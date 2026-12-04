@@ -20,7 +20,7 @@ through their public APIs, anonymously, within their published rate limits.
 | Delta sync | Every upsert is classified `new`, `updated` or `unchanged` (tracked-field comparison in SQLite) |
 | Metadata richness | Authors, ORCIDs, EPFL lab acronyms, parent organizations (ENAC / SB / EPFL), unit managers (PIs), funding, keywords, licence, access rights, DOI, file count/size/extensions, linked code repository |
 | Local-first UI | The browser only reads SQLite; upstream calls happen exclusively on **Run Scraper (Live API)** and on an explicit **Preview Data** request |
-| In-browser data preview | **Preview Data** on a card opens an overlay that renders CSV/TSV tables, JSON, GeoJSON maps, PDFs, source code, text/YAML/Markdown, images and the file list of remote ZIP archives — never downloading a multi-GB archive; the previewable formats come from one declarative `PREVIEW_REGISTRY` shared by backend and UI |
+| In-browser data preview | **Preview Data** on a card opens an overlay that renders CSV/TSV/XLSX tables (Table, Profile, Chart and Map views), Jupyter notebooks, JSON, GeoJSON maps, PDFs, source code, text/YAML/Markdown, images and a searchable file list of remote ZIP archives — never downloading a multi-GB archive; the previewable formats come from one declarative `PREVIEW_REGISTRY` shared by backend and UI |
 | Live console | Every scraper log line is streamed into the dashboard by cursor-based polling (1.5 s during a harvest, 10 s when idle, paused while the tab is hidden) |
 | Exports | CSV and JSON of the currently filtered result set |
 
@@ -117,12 +117,15 @@ python -m unittest discover -s tests -v
 | Module | Covers |
 |---|---|
 | `tests/test_models_and_storage.py` | Normalization / typing / file-summary helpers, delta detection (`new` / `updated` / `unchanged`), superset DOI merge, JSON mirror rewrites, and per-scope harvest-run retention |
-| `tests/test_preview_and_api.py` | SSRF allow-list, `PREVIEW_REGISTRY` resolution, the shared byte parsers, in-memory ZIP directory + member extraction (CSV, source code, PDF, PNG), and live `create_server(port=0)` round-trips for every JSON endpoint |
-| `tests/test_e2e_playwright.py` | Cards, search, keyword badges and the preview modal in Chromium; auto-skipped unless `playwright` is installed (`pip install playwright` then `playwright install chromium`) |
+| `tests/test_harvester.py` | Cross-repository funding de-duplication (one grant spelled two ways yields one badge, distinct grants survive), the `Retry-After` reader both scrapers import from `backend.scrapers`, and the JSON-mirror `last_run.id` parity with `harvest_runs` |
+| `tests/test_preview_and_api.py` | SSRF allow-list, `PREVIEW_REGISTRY` resolution, the shared byte parsers (headerless CSV, the 100-row cap boundary, stdlib `.xlsx`, `.ipynb` → Markdown, corrupt workbook), in-memory ZIP directory + member extraction (CSV, XLSX, notebook, source code, PDF, PNG, nested archives), archive notices, and live `create_server(port=0)` round-trips for every JSON endpoint |
+| `tests/test_e2e_playwright.py` | Cards, search, keyword badges and the preview modal in Chromium — including the `Table → Profile → Chart` tabs of the parsed CSV — failing on any console or page error; the fixture dates come from `date.today()` so the card is always inside the default window. Auto-skipped unless `playwright` is installed (`pip install playwright` then `playwright install chromium`) |
 
 The ZIP tests patch `_remote_zip_size` and `_HttpRangeFile` with an in-memory archive,
 so the remote-inspection path is exercised byte-for-byte without contacting Zenodo, and
 `/api/preview` is checked over real HTTP against a temporary SQLite database.
+`python tasks.py check` runs that whole suite plus `compileall` (including `tasks.py`) and
+`node --check` on both JavaScript files — the gate to pass before a commit.
 
 ---
 
@@ -154,14 +157,34 @@ so `app.js` only keeps the dashboard: cards, filters, exports and polling.
 
 | File | Preview |
 |---|---|
-| `.csv`, `.tsv` | First **256 KB**, decoded UTF-8 (latin-1 fallback), delimiter auto-detected, header row + at most **100 rows**. The overlay renders a sticky-header table with row numbers, a client-side row filter and a truncation banner, plus a **Quick Chart** view (inline SVG, no library) with X/Y column pickers over the first 100 rows |
+| `.csv`, `.tsv` | First **256 KB**, decoded UTF-8 (latin-1 fallback), delimiter auto-detected, header row + at most **100 rows** — exactly 100 rows is reported complete and only a real 101st row raises the truncation banner. A first row whose cells all parse as finite numbers is treated as **data**, not as a header: the columns become `Col 1…N` and row 1 stays visible. The overlay renders the **Table / Profile / Chart / Map** views described below |
+| `.xlsx` | Up to **4 MB**, parsed with `zipfile` + `xml.etree` only (no spreadsheet library): the **first worksheet** in workbook order, shared strings, inline strings, numbers and booleans, sparse cells kept aligned by their `A1` reference. The worksheet name appears in the banner and the result is the same table payload as CSV, so Profile/Chart/Map work identically — standalone or inside a ZIP |
 | `.geojson`, `.json` | First **1 MB**. GeoJSON (`FeatureCollection`, `Feature`, `GeometryCollection`, standard geometries) is rendered on a Leaflet map (loaded lazily from unpkg only when needed, with a formatted-JSON fallback when offline); other JSON is pretty-printed |
 | `.pdf` | A direct PDF URL is hot-linked into an `<iframe>` (the browser streams and paginates it natively, so nothing is proxied). A PDF **inside an archive** cannot be hot-linked: up to **8 MB** are extracted, inlined as base64 and rendered from a Blob URL that the overlay revokes when you switch file or close the modal |
 | `.py`, `.js`, `.ts`, `.c`, `.cpp`, `.h`, `.rs`, `.go`, `.java`, `.r`, `.jl`, `.sh`, `.sql`, `.toml`, `.ini`, `.cfg`, `.xml`, `.rst`, `.tex`, `.bib`, plus extensionless `Makefile` / `Dockerfile` / `LICENSE` / `README` | Source code, build files and documentation share the text viewer: first **256 KB** in a monospace pane (Markdown files detected by `.md` still get the Rendered \| Raw toggle) |
 | `.txt`, `.md`, `.yml`, `.yaml` | First **256 KB**. `.md` files are formatted by default (headings, bold, inline/fenced code, bullet lists, clickable links — every character escaped before formatting) with a **Rendered \| Raw** toggle; other text is a monospace viewer |
-| `.zip` | The **central directory only**, read through HTTP `Range` requests (HEAD/Content-Range probe + seekable remote file wrapper), so a 17 GB archive lists its entries with one 1 MB range request. Up to 200 entries: path, extension badge, uncompressed size, and a **Preview** pill on CSV/TSV/JSON/GeoJSON/text/Markdown/YAML/image/PDF/source-code members. Clicking one reads only that member (≤ 10 MB uncompressed, ≤ 12 MB compressed, ≤ 4 MB for inlined images) and shows it under a sticky **← Back to `<archive>` contents** breadcrumb; archives whose directory would exceed a 12 MB metadata budget are refused with HTTP 413 |
+| `.ipynb` | First **1 MB** of a Jupyter notebook, reassembled as **Markdown** for the existing viewer: Markdown cells verbatim, code cells as fenced blocks labelled with the notebook kernel language, empty cells skipped. The **Rendered \| Raw** toggle applies as for any `.md` file |
+| `.zip` | The **central directory only**, read through HTTP `Range` requests (HEAD/Content-Range probe + seekable remote file wrapper), so a 17 GB archive lists its entries with one 1 MB range request. Up to 200 entries: path, extension badge, uncompressed size, and a **Preview** pill on CSV/TSV/XLSX/notebook/JSON/GeoJSON/text/Markdown/YAML/image/PDF/source-code members. The banner summarises the extension composition ("180 .csv · 12 .png") and the listing is searchable by path or extension, with a **Previewable only** facet. Clicking a member reads only that file (≤ 10 MB uncompressed, ≤ 12 MB compressed, ≤ 4 MB for inlined images) and shows it under a sticky **← Back to `<archive>` contents** breadcrumb; archives whose directory would exceed a 12 MB metadata budget are refused with HTTP 413 |
 | `.png`, `.jpg`, `.jpeg`, `.webp`, `.svg` | Hot-linked full-resolution image (images extracted from a ZIP are inlined as a base64 data URI instead) |
 | `.nc`, `.zarr`, `.gpkg`, `.parquet`, `.h5`, … | Explicit "binary scientific format" notice with the direct download link |
+| `.tar.gz`, `.tgz`, `.tar`, `.rar`, `.7z`, `.bz2`, `.xz` | Only ZIP exposes a readable central directory over HTTP ranges, so these are never fetched: an explicit "archive format — download to inspect locally" notice with the download link, used for a direct file **and** for an archive stored inside a ZIP |
+
+**Tabular views.** A `kind: "table"` payload (CSV, TSV or XLSX, standalone or extracted
+from a ZIP) renders through four tabs, each re-rendered from the cached payload with no
+network call: **Table** (row numbers, row filter, sticky header), **Profile** (a column
+profile: per-column type — numeric, coordinate, date or text — non-empty and missing
+percentages, then
+`min · mean · max` or the unique-value count and top values), **Chart** (inline SVG with
+no chart library: X/Y column pickers, real numeric X scaling, `Line | Scatter` — Line
+only when X is the row order or strictly monotonic — an optional `Log Y` that drops
+non-positive values with an explicit notice, and a line that breaks instead of bridging
+missing points) and **Map** (offered only when a numeric latitude/longitude column pair
+holds at least one plausible point; the rows become GeoJSON points drawn by the same
+lazy Leaflet loader). The default file is chosen smartly: the modal opens the file that
+says the most about a dataset — a `README.md`, then `.md`, `.geojson`,
+`.csv`/`.tsv`/`.xlsx`, `.ipynb`, `.json`, an image, a PDF, a `.zip` and a `.txt`, and only
+then the first file of the inventory — so a multi-gigabyte archive is never opened while a
+`README.md` is available.
 
 **Session cache.** `frontend/preview.js` keeps a bounded `Map` of the last 40 preview
 payloads keyed by `url + "::" + inner_path`. Opening a record, switching files,

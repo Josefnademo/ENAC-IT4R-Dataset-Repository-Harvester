@@ -1308,6 +1308,7 @@ body.preview-open {
 
 .preview-tools {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.75rem;
   margin-bottom: 0.6rem;
@@ -1675,6 +1676,37 @@ body.preview-open {
   outline-offset: 1px;
 }
 
+/* Inline checkbox used by the "Log Y" and "Previewable only" facets. */
+.preview-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex: 0 0 auto;
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.preview-check input {
+  width: 0.95rem;
+  height: 0.95rem;
+  margin: 0;
+  accent-color: var(--epfl-red);
+}
+
+.preview-check input:focus-visible {
+  outline: 2px solid var(--epfl-red);
+  outline-offset: 1px;
+}
+
+/* Profile view: right-aligned counts stay aligned across columns. */
+.preview-table .preview-amount {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 .preview-chart {
   padding: 0.5rem 0.65rem 0.75rem;
   background: var(--surface);
@@ -1713,6 +1745,14 @@ body.preview-open {
   font-family: var(--mono);
   font-size: 11px;
   fill: var(--ink-muted);
+}
+
+/* Axis titles sit above the plot and under the X axis. */
+.preview-chart-title {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  fill: var(--ink-soft);
 }
 
 /* ------------------------------------------------------ rendered Markdown */

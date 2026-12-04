@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-PYTHON_SOURCES = ("backend", "run.py", "tests")
+PYTHON_SOURCES = ("backend", "run.py", "tests", "tasks.py")
 JS_FILES = ("frontend/preview.js", "frontend/app.js")
 #: Never descend into environments or VCS folders while cleaning byte-code.
 SKIP_DIRS = frozenset({".git", ".venv", "venv", "env", "node_modules"})

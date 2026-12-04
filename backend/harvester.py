@@ -307,7 +307,11 @@ def execute_harvest(
                 if message
             )[:500],
         }
-        storage.record_run(run)
+        recorded = storage.record_run(run)
+        # Mirror parity: ``dataset_cache.json`` must describe the same run row as
+        # SQLite, so the freshly assigned ``harvest_runs.id`` travels with it
+        # (``Storage.last_run()`` has always exposed that column).
+        run["id"] = recorded["id"]
         mirror = storage.export_json_mirror(run)
 
         logger.info(

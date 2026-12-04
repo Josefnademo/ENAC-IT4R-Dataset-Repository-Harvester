@@ -362,11 +362,16 @@ hold a `publication` row.
 **Delta detection.** `upsert_records()` opens one transaction, reads the existing row for
 each incoming `canonical_id`, and compares it field-by-field against `TRACKED_FIELDS`
 (`title`, `abstract`, `affiliations`, `unit_managers`, `doi`, `publication_date`,
-`resource_type`, `funding`, `code_repo`, `keywords`, `url`):
+`resource_type`, `funding`, `code_repo`, `file_summary`, `keywords`, `url` — the same
+tuple as `backend/config.py`):
 
 - no existing row → `sync_status = "new"`, `first_seen = last_seen = now`
 - any tracked field differs → `sync_status = "updated"`, `first_seen` kept, `last_seen = now`
 - nothing differs → `sync_status = "unchanged"`, only `last_seen` refreshed
+
+`file_summary` is tracked so a new upload — or the same inventory re-read with its preview
+`entries` — marks the record `updated` instead of leaving it `unchanged`; that is what keeps
+the overlay's file selector current.
 
 The returned counters (`{"new": n, "updated": n, "unchanged": n}`) are what the UI shows in
 Hub Metrics and what the run row stores.
@@ -408,20 +413,44 @@ never leave a half-written file. Top-level keys:
 
 ```json
 {
-  "generated_at": "2026-11-13T13:58:29+00:00",
+  "generated_at": "2026-11-24T13:36:36+00:00",
   "schema_version": "1.5",
   "app": "ENAC-IT4R Dataset & Repository Harvester",
-  "record_count": 668,
-  "counts_by_source": { "infoscience": 380, "zenodo": 445 },
-  "counts_by_resource_class": { "dataset": 502, "software": 65, "other": 101 },
+  "record_count": 680,
+  "counts_by_source": { "infoscience": 396, "zenodo": 450 },
+  "counts_by_resource_class": { "dataset": 511, "software": 68, "other": 101 },
   "source_labels": { "zenodo": "...", "infoscience": "...", "merged": "..." },
-  "last_run": { "...": "same shape as the harvest_runs row" },
+  "last_run": {
+    "id": 42,
+    "run_at": "2026-11-24T13:36:36+00:00",
+    "date_from": "2026-10-26",
+    "date_to": "2026-11-24",
+    "resource_type": "dataset",
+    "zenodo_status": "ok",
+    "infoscience_status": "ok",
+    "new_count": 2,
+    "updated_count": 5,
+    "unchanged_count": 7,
+    "zenodo_found": 5,
+    "infoscience_found": 14,
+    "merged_count": 5,
+    "total_records": 680,
+    "duration_seconds": 1.15,
+    "notes": ""
+  },
   "items": [ { "...": "full HarvestRecord dictionaries incl. window_date" } ]
 }
 ```
 
+`last_run` is the `harvest_runs` row that produced the file, and `id` is part of it:
+`harvester.execute_harvest()` copies the `{"id", "coalesced"}` dict returned by
+`Storage.record_run()` into `run["id"]` **before** calling `export_json_mirror()`, so the
+mirror and SQLite describe the same row. A restart, or a plain `Storage.last_run()` read,
+therefore yields an identical object instead of a mirror entry missing its primary key.
+
 `counts_by_source` counts a DOI-merged record once per source, so its total exceeds
-`record_count`; `counts_by_resource_class` always sums to `record_count`.
+`record_count` (680 records carrying 846 source attachments);
+`counts_by_resource_class` always sums to `record_count`.
 
 ### 5.3 Why both
 
@@ -644,7 +673,9 @@ reload finds the inventory in SQLite.
 
 | Extensions | Strategy | Response |
 |---|---|---|
-| `.csv`, `.tsv` | Range GET for the first 262 144 bytes, incomplete trailing line dropped, UTF-8 then latin-1, `csv.Sniffer` on the first 8 KB (delimiters `, ; \t \|`), header + at most 100 rows | `{"kind": "table", "truncated", "columns", "rows", "row_count_shown"}` |
+| `.csv`, `.tsv` | Range GET for the first 262 144 bytes, incomplete trailing line dropped, UTF-8 then latin-1, `csv.Sniffer` on the first 8 KB (delimiters `, ; \t \|`), header + at most 100 rows; a first row whose cells all parse as finite floats is treated as **data** (columns become `Col 1…N`) | `{"kind": "table", "truncated", "headerless", "columns", "rows", "row_count_shown"}` |
+| `.xlsx` | Up to 4 194 304 bytes (`MAX_INNER_XLSX_BYTES`), parsed with `zipfile` + `xml.etree` only: first worksheet in workbook order, `xl/sharedStrings.xml`, inline strings, numbers and booleans, sparse cells re-aligned from their `A1` reference, ragged rows padded to the widest one | `{"kind": "table", "truncated", "headerless", "columns", "rows", "row_count_shown", "sheet_name"}`; an unreadable container answers `{"kind": "unsupported", "reason": "Cannot read the spreadsheet container"}` |
+| `.ipynb` | Up to 1 048 576 bytes; Markdown cells verbatim, code cells as fenced blocks labelled with the notebook kernel language, empty cells skipped | `{"kind": "text", "format": "markdown", "truncated", "content"}` |
 | `.geojson`, `.json` | Up to 1 048 576 bytes; JSON parsed; GeoJSON detected via `type` in `FeatureCollection`, `Feature`, `GeometryCollection`, `Point`, `MultiPoint`, `LineString`, `MultiLineString`, `Polygon`, `MultiPolygon` | `{"kind": "geojson", "geojson"}` or `{"kind": "json", "content"}` (pretty-printed); unparsable/truncated JSON degrades to `text` |
 | `.pdf` | A direct URL is never proxied: the validated link is returned and the overlay embeds it in an `<iframe>`. A PDF inside a ZIP cannot be hot-linked, so it is extracted under the member budgets (capped at 8 MB by `MAX_INNER_PDF_BYTES`) and inlined | `{"kind": "pdf", "pdf_url"}` directly, or `{"kind": "pdf", "pdf_base64", "from_zip": true, "inner_path"}` from a ZIP |
 | Source code and configuration: `.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.vue`, `.c`, `.cpp`, `.h`, `.hpp`, `.rs`, `.go`, `.java`, `.r`, `.jl`, `.m`, `.sql`, `.sh`, `.bash`, `.zsh`, `.toml`, `.ini`, `.cfg`, `.conf`, `.xml`, `.rst`, `.tex`, `.bib`, `.gitignore`, `.env.example`, plus the exact basenames `Makefile`, `Dockerfile`, `LICENSE` and `README` | Same 256 KB text reader as `.txt` and same `TEXT_BYTE_LIMIT`; exact basenames are matched first, so `README.md` still resolves through its extension | `{"kind": "text", "truncated", "content"}` |
@@ -653,6 +684,7 @@ reload finds the inventory in SQLite.
 | `.zip` + `inner=<member>` | Central directory located as below, then **only that member's compressed bytes** are fetched; member budget 10 MB uncompressed / 12 MB compressed, images 4 MB, PDFs 8 MB | same payload as the matching direct format, plus `"inner_path"`; an extracted image becomes `{"kind": "image", "image_url": "data:<mime>;base64,…", "from_zip": true}` |
 | `.png`, `.jpg`, `.jpeg`, `.webp`, `.svg` | No proxy at all: the validated URL is returned for hot-linking | `{"kind": "image", "image_url"}` |
 | anything else (`.nc`, `.zarr`, `.gpkg`, `.parquet`, `.h5`, …) | no fetch | `{"kind": "unsupported", "reason": "Binary scientific format — download record to inspect in Python/QGIS"}` |
+| archives that are not ZIP (`.tar.gz`, `.tgz`, `.tar`, `.rar`, `.7z`, `.bz2`, `.xz`) | no fetch: only ZIP exposes a readable central directory over ranges | `{"kind": "unsupported", "reason": "Archive format — download to inspect locally"}` — the same wording is used for such a file stored **inside** a ZIP |
 
 `_fetch_bytes()` asks for `limit + 1` bytes through a `Range` header and stops as
 soon as the buffer exceeds the budget, so truncation is detected without reading the
@@ -660,8 +692,17 @@ rest of the file. `Accept-Encoding: identity` keeps the budget in transferred by
 rather than decompressed bytes, a `200` response (server ignoring Range) is still
 capped by `iter_content`, and a `416` (range past EOF) is retried without Range.
 Direct downloads and ZIP members share the same byte parsers
-(`_parse_table_bytes()`, `_parse_structured_bytes()`, `_parse_text_bytes()`), so a CSV
+(`_parse_table_bytes()`, `_parse_xlsx_bytes()`, `_parse_notebook_bytes()`,
+`_parse_structured_bytes()`, `_parse_text_bytes()`), so a CSV, spreadsheet or notebook
 renders identically whether it sits behind a URL or inside an archive.
+
+CSV, TSV and XLSX all converge on `_table_payload()`, so the frontend only ever sees
+one tabular contract: `_collect_grid()` strips blank rows and checks the 100-row cap
+*before* appending (a file with exactly 100 data rows is reported complete, only a real
+101st row sets `truncated`), `_is_numeric_row()` decides between a header and a
+headerless instrument dump, and `sheet_name` is added when the container has one.
+`_unsupported_reason()` keeps the notice honest: a `.tar.gz` is an archive the browser
+cannot open, not a "binary scientific format".
 
 Every preview request goes through one module-level `HTTP_SESSION` (pool 4/8) whose
 adapter carries `urllib3`'s `Retry(total=2, connect=2, read=1, backoff_factor=0.25)`
@@ -717,20 +758,33 @@ classifies `inner` through `resolve_preview_spec()` — an unsupported extension
 The overlay lives in `frontend/preview.js`, loaded before `app.js`; `app.js` calls
 `initPreview()` once and keeps only the delegated `[data-preview-id]` click that
 forwards to `openPreviewByKey()`. State is `previewState` (`item`, `entries`, `index`,
-`view`, `payload`, `entry`, `chartX`, `chartY`, `token`, `map`); the inner ZIP path is
-read from `payload.inner_path`, so the breadcrumb always matches the rendered file.
+`view`, `payload`, `entry`, `chartX`, `chartY`, `chartType`, `logY`, `token`, `map`);
+the inner ZIP path is read from `payload.inner_path`, so the breadcrumb always matches
+the rendered file, and `loadPreviewFile()` resets the view and the chart state so a new
+file never inherits the previous one's chart axes.
 
 `renderPreviewPayload()` dispatches on `kind`:
 
-* **table** — `renderPreviewTable()` builds a `<table>` with sticky headers and a
+* **table** — `renderPreviewTable()` builds one `<table>` with sticky headers and a
   sticky row-number column, a `title` on every cell (full value even when ellipsised)
   and a row filter (`bindPreviewTableFilter()`) that hides non-matching `<tr>`s and
-  updates the "shown / total" counter. The banner states that only the first 256 KB
-  and 100 rows are displayed whenever `truncated` is true. When at least one column is
-  numeric (60% of its non-empty cells parse as finite numbers), a
-  **Table | Quick Chart** toggle and X/Y `<select>`s appear; `renderPreviewChart()`
-  draws an inline `<svg>` polyline (EPFL Red stroke, three grid lines, min/mid/max
-  labels, `<title>` tooltips) over the first 100 rows, still without a chart library.
+  updates the "shown / total" counter. The banner reports truncation, the worksheet
+  name and a headerless payload. A `Table | Profile | Chart | Map` pill group
+  (`renderPreviewViewToggle()`, `previewViewState()`) re-renders from the cached
+  payload: **Profile** (`renderPreviewProfile()`) infers a per-column type (numeric,
+  coordinate, date, text) with non-empty/missing counts and `min · mean · max` or the
+  unique-value count and top values; **Chart** adds X/Y `<select>`s and a
+  `Line | Scatter` picker (`previewResolvedChartType()`: Line when X is the row order or
+  strictly monotonic, Scatter otherwise so a non-monotonic X never draws a meaningless
+  zig-zag), a `Log Y` toggle that drops non-positive values with an explicit notice,
+  true numeric X scaling (`(x - xMin) / (xMax - xMin)`, never the row index), both axis
+  titles, three Y ticks and three X ticks formatted by `previewChartNumber()` (three
+  decimals, exponential notation outside `[0.001, 10000)` so `8.33e-09` never collapses
+  to `0`), an explicit "not enough numeric values" notice instead of an empty SVG, and
+  polylines split at every gap so a line never bridges a missing value; **Map** is only
+  offered when a numeric lat/lon pair holds at least one plausible point, and
+  `previewTableGeojson()` turns the rows into GeoJSON points for the same lazy Leaflet
+  loader.
 * **geojson** — `renderPreviewGeojsonShell()` emits the map container, a status line
   and a hidden `<pre class="preview-code">` fallback. `loadLeaflet()` lazily injects
   `leaflet@1.9.4` CSS + JS from unpkg **only on first use**; `mountPreviewMap()` adds
@@ -738,18 +792,23 @@ read from `payload.inner_path`, so the breadcrumb always matches the rendered fi
   listing up to 12 feature properties (all HTML-escaped). If the CDN is unreachable,
   the map is hidden and the formatted GeoJSON is revealed instead.
 * **zip** — internal paths, extension badges, uncompressed sizes and a **Preview** pill
-  on CSV/TSV/JSON/GeoJSON/text/Markdown/YAML/image/PDF/source-code members. Previewable rows carry
+  on CSV/TSV/XLSX/notebook/JSON/GeoJSON/text/Markdown/YAML/image/PDF/source-code
+  members. The banner adds the extension composition ("180 .csv · 12 .png") and
+  `bindPreviewZipFilter()` drives a path/extension search plus a **Previewable only**
+  facet over `data-zip-search` / `data-zip-previewable`. Previewable rows carry
   `data-zip-inner`; one delegated click on `#preview-body` calls
   `loadPreviewFile(index, inner)`, which requests
   `/api/preview?url=…&name=…&inner=…`, and `renderPreviewPayload()` prepends the sticky
   breadcrumb from `renderPreviewInnerBar()` (`data-preview-back`). Going back reloads
   the archive listing straight from the session cache.
 * **json / text** — `<pre class="preview-code">` with `escapeHtml()`, plus the
-  truncation banner where applicable. A `.md` file (direct or inside a ZIP) is rendered
-  by `renderMarkdown()`: the document is escaped **first**, fenced blocks are parked as
-  placeholders, then headings `#`–`###`, bold, inline code, bullet lists and `https://`
-  links are added, so no upstream byte can inject markup. A **Rendered | Raw** toggle
-  re-renders from the cached payload without a new request.
+  truncation banner where applicable. A `.md` file (direct or inside a ZIP) **and a
+  Jupyter notebook** (whose payload carries `format: "markdown"`) is rendered by
+  `renderMarkdown()`: the document is escaped **first**, fenced blocks are parked as
+  placeholders (their language token is metadata, not content), then headings `#`–`###`,
+  bold, inline code, bullet lists and `https://` links are added, so no upstream byte
+  can inject markup. A **Rendered | Raw** toggle re-renders from the cached payload
+  without a new request.
 * **image** — a centered, responsive `<img>` (max-height 58 vh); `previewImageUrl()`
   accepts both allow-listed `https://` URLs and the `data:image/…;base64,` payloads
   produced for ZIP members.
@@ -762,11 +821,15 @@ read from `payload.inner_path`, so the breadcrumb always matches the rendered fi
 
 `openPreview(item)` drives the selector: `previewEntries(item)` collects the cached
 `entries`, `populatePreviewSelect()` fills `#preview-file` (`key · size_human`, the
-list disabled below two files) and `loadPreviewFile(0, "")` renders the first one. When
-the record has no cached entries, the body shows "Loading file list from
-repository…", `GET /api/record-files?id=<canonical_id>` is awaited under the same
+list disabled below two files) and `pickDefaultPreviewIndex()` chooses the file to
+render first (a `README.md`, then `.md`, `.geojson`, `.csv`/`.tsv`/`.xlsx`, `.ipynb`,
+`.json`, an image, a PDF, a ZIP, a `.txt`, and only then the first inventory entry —
+listing index 0 is often the multi-gigabyte archive). When the record has no cached
+entries, the body shows "Loading file list from repository…",
+`GET /api/record-files?id=<canonical_id>` is awaited under the same
 `previewState.token` guard, the returned summary is written into `state.items`
-(`cachePreviewInventory()`), the selector is populated and the first file is loaded.
+(`cachePreviewInventory()`), the selector is populated and the same default file is
+loaded.
 A record with no attachments at all shows "No downloadable files are attached to
 this record."; a failure renders the backend `detail` inside
 `.preview-notice.is-error`.
@@ -788,13 +851,14 @@ the `preview-open` scroll lock.
 | `backend/config.py` | Paths, verified API constants, `RESOURCE_FILTERS` taxonomy | Add a filter (e.g. `publication`) by adding a key with `zenodo_query`, `infoscience_query`, `classes`, `label`, `pill`, `description` |
 | `backend/models.py` | `HarvestRecord`, `clean_text()`, `split_keywords()`, type classification, file summaries (counts + first 25 `entries` with download URLs) | Add a field: extend the dataclass, `to_dict()`, `record_from_row()` and `storage.COLUMNS` |
 | `backend/preview.py` | SSRF allow-list, the `PREVIEW_REGISTRY` format table, bounded Range fetches per format, shared byte parsers, table/JSON/GeoJSON/text/ZIP/image/PDF payloads, ZIP-member extraction (`inner=`), on-demand Zenodo file inventory | Add a format: one `PREVIEW_REGISTRY` entry, plus a `_parse_<format>_bytes()` parser and a dispatch branch when it needs a new `kind`; a new trusted host goes in `ALLOWED_HOSTS` |
+| `backend/scrapers/__init__.py` | The `FetchResult` contract, the three `STATUS_*` constants and `_retry_after()`, the `Retry-After` reader both scrapers import | Add a repository: return a `FetchResult` from a `fetch_<source>_records()` function |
 | `backend/scrapers/zenodo.py` | Lucene query build, creator/grant/license extraction, keyword splitting, pacing | Add a metadata extractor (e.g. `metadata.dates`) |
 | `backend/scrapers/infoscience.py` | Solr query build, DSpace metadata extraction, WAF replay | Add a CRIS field (`cris.virtual.*`) to the record mapping |
-| `backend/harvester.py` | Window resolution, parallel fetch, DOI merge, run bookkeeping | Change merge precedence in `_merge_pair()` |
+| `backend/harvester.py` | Window resolution, parallel fetch, DOI merge (`_merge_pair()`, `_merge_funding()`) and run bookkeeping (the recorded `id` travels into the JSON mirror) | Change merge precedence in `_merge_pair()` or the funding de-duplication rule in `_funding_key()` |
 | `backend/storage.py` | SQLite schema, delta detection, JSON mirror, on-demand `file_summary` caching | Add a tracked field to `TRACKED_FIELDS` to make it delta-sensitive |
 | `backend/logger.py` | Ring-buffer log handler + cursor snapshots | Change `LOG_BUFFER_SIZE` for a longer console history |
 | `backend/server.py` | Static serving + JSON API | Add a new `/api/*` route in `_handle_api()` |
-| `frontend/preview.js` | The whole preview overlay: `previewState`, on-demand file inventory, session cache (`MAX_PREVIEW_CACHE`), table + row filter, inline SVG quick chart, clickable ZIP members with breadcrumb, Markdown renderer, image/PDF/unsupported/GeoJSON renderers and the lazy Leaflet loader | Member previewability comes from `state.previewExtensions` (the backend registry), so new member types need no change here; a new view goes in `renderPreviewPayload()`, and a new toggle reuses the delegated `[data-*]` click handler in `initPreview()` |
+| `frontend/preview.js` | The whole preview overlay: `previewState`, on-demand file inventory, session cache (`MAX_PREVIEW_CACHE`), the `Table \| Profile \| Chart \| Map` views over one tabular payload, row/ZIP filters, clickable ZIP members with breadcrumb, Markdown renderer (also used for notebooks), image/PDF/unsupported/GeoJSON renderers and the lazy Leaflet loader | Member previewability comes from `state.previewExtensions` (the backend registry), so new member types need no change here; a new view goes in `renderPreviewPayload()`, and a new toggle reuses the delegated `[data-*]` click handler in `initPreview()` |
 | `frontend/app.js` | Rendering, filtering, exports, adaptive log polling (`scheduleLogPoll()`), and the single-control collapsible contract (`collapsiblePill()`, `renderCollapsibleText()` for prose, `renderCollapsibleItems()` for lists, behind one `[data-collapsible-toggle]` handler) | Field renderers are centralized in `metaList()`, `renderAuthors()`, `renderHeaderBadges()`, `renderFunding()` and `renderKeywords()`; the label vocabulary in `SOURCE_LABELS` and `FALLBACK_FILTERS`; preview entry points in `frontend/preview.js` |
 
 **Design rules kept throughout:** no third-party Python package beyond `requests`; no
@@ -810,15 +874,18 @@ labelled result rather than a silent empty page.
 
 ```bash
 python -m unittest discover -s tests -v
+python tasks.py check    # compileall + node --check on both JS files + this suite
 ```
 
 | Module | Coverage |
 |---|---|
 | `test_models_and_storage.py` | `HarvestRecord` helpers and file summaries; delta detection across `new` / `updated` / `unchanged`; superset merge that must survive a later partial harvest; `update_file_summary()` mirroring; `MAX_RUNS_PER_SCOPE` retention |
+| `test_harvester.py` | Cross-repository funding de-duplication (`"Fostering … Exascale"` and `"FOSTERING … EXASCALE (EoCoE-III)"` collapse to one badge while distinct grants survive); the `Retry-After` reader both scrapers import from `backend.scrapers`; and the JSON-mirror parity of `last_run.id` — one mocked `execute_harvest()` writes the same row id to `harvest_runs` and to `dataset_cache.json` |
 | `test_preview_and_api.py` | SSRF allow-list, `resolve_preview_spec()` matrix, `supported_preview_extensions()`, the shared table/structured parsers, in-memory ZIP central directory and member extraction (CSV, code, PDF, PNG, 404/413 cases), direct PDF/image dispatch, and a real `create_server(port=0)` instance serving `/api/data`, `/api/filters`, `/api/logs`, `/api/status`, `/api/preview` and `/api/record-files` |
-| `test_e2e_playwright.py` | Optional Chromium walkthrough (cards, search, keyword badge, preview modal, `Escape`), skipped with `unittest.skipUnless` when `playwright` is not installed |
+| `test_e2e_playwright.py` | Optional Chromium walkthrough (cards, search, keyword badge, preview modal with the `Table → Profile → Chart` tabs, `Escape`); the fixture dates are generated from `date.today()`, so the card always falls inside the default seven-day window, and the run fails on any console error or uncaught page error. Skipped with `unittest.skipUnless` when `playwright` is not installed |
 
 The ZIP cases patch `_remote_zip_size()` and `_HttpRangeFile` with a buffered archive, so
-the remote-inspection code runs unmodified without contacting Zenodo; the API cases patch
+the remote-inspection code runs unmodified without contacting Zenodo; the harvest cases patch
+both `fetch_*_records()` functions and `get_storage()`; the API cases patch
 `storage._default_storage` with a temporary SQLite database.
 

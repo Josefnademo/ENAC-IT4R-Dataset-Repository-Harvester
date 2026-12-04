@@ -10,7 +10,10 @@ previewed on its own (``inner`` argument): only that member's bytes are read.
 ``PREVIEW_REGISTRY`` is the single declarative table mapping every previewable
 extension (or exact basename such as ``Makefile``) to a handler kind and its
 byte budget, and direct URLs and ZIP members both render through the same
-byte parsers.
+byte parsers. Spreadsheets (``.xlsx``) and Jupyter notebooks (``.ipynb``) are
+parsed with the standard library only — ``zipfile`` plus ``xml.etree`` for the
+former, ``json`` for the latter — so a tabular file always reaches the same
+Table/Profile/Chart views whatever its container.
 
 Security: only ``https://`` URLs on ``zenodo.org`` or ``infoscience.epfl.ch``
 are accepted (SSRF allow-list), and every fetch is bounded.
@@ -23,9 +26,11 @@ import csv
 import io
 import json
 import logging
+import math
 import re
+import xml.etree.ElementTree as ET
 import zipfile
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 import requests
@@ -52,6 +57,9 @@ MAX_ZIP_MEMBER_BYTES = 10485760
 MAX_INNER_IMAGE_BYTES = 4194304
 #: A PDF extracted from a ZIP is base64-inlined too.
 MAX_INNER_PDF_BYTES = 8 * 1024 * 1024
+#: A spreadsheet is unzipped and parsed in memory: cap it well below the ZIP
+#: member ceiling so one Excel sheet cannot stall the request handler.
+MAX_INNER_XLSX_BYTES = 4 * 1024 * 1024
 
 IMAGE_MIME_TYPES = {
     ".png": "image/png",
@@ -76,8 +84,10 @@ _TEXT_EXTENSIONS = (
 PREVIEW_REGISTRY: Dict[str, Tuple[str, int]] = {
     ".csv": ("table", TABULAR_BYTE_LIMIT),
     ".tsv": ("table", TABULAR_BYTE_LIMIT),
+    ".xlsx": ("xlsx", MAX_INNER_XLSX_BYTES),
     ".json": ("structured", STRUCTURED_BYTE_LIMIT),
     ".geojson": ("structured", STRUCTURED_BYTE_LIMIT),
+    ".ipynb": ("notebook", STRUCTURED_BYTE_LIMIT),
     ".zip": ("zip", 0),
     ".pdf": ("pdf", MAX_INNER_PDF_BYTES),
     # Extensionless files every repository and code archive contains.
@@ -147,8 +157,23 @@ GEOJSON_TYPES = frozenset(
 UNSUPPORTED_BINARY_REASON = (
     "Binary scientific format — download record to inspect in Python/QGIS"
 )
+ARCHIVE_UNSUPPORTED_REASON = "Archive format — download to inspect locally"
 NO_RANGE_REASON = "Remote server does not support partial ZIP inspection"
 BAD_ZIP_REASON = "Cannot read the remote ZIP central directory"
+BAD_XLSX_REASON = "Cannot read the spreadsheet container"
+#: Archives that are not ZIP cannot be inspected in the browser at all; the
+#: generic "binary scientific format" wording would be misleading for them.
+_ARCHIVE_EXTENSIONS = (
+    ".zip", ".tar.gz", ".tgz", ".tar", ".rar", ".7z", ".bz2", ".xz",
+)
+
+
+def _unsupported_reason(filename: str) -> str:
+    """Honest reason for a file the registry cannot render."""
+    text = str(filename or "").casefold()
+    if text.endswith(_ARCHIVE_EXTENSIONS):
+        return ARCHIVE_UNSUPPORTED_REASON
+    return UNSUPPORTED_BINARY_REASON
 
 
 def resolve_preview_spec(filename: str) -> Tuple[str, int]:
@@ -363,6 +388,76 @@ def _drop_incomplete_line(raw: bytes) -> bytes:
 # ---------------------------------------------------------------------------
 # Per-format previews
 # ---------------------------------------------------------------------------
+def _is_empty_row(cells: Iterable[Any]) -> bool:
+    """A blank line or a row whose every cell is whitespace carries no data."""
+    return not any(str(cell).strip() for cell in cells)
+
+
+def _is_numeric_row(cells: List[str]) -> bool:
+    """True when every non-empty cell of the row parses as a finite float.
+
+    Headerless instrument dumps (``1901200000000,8.3321e-09``) would otherwise
+    lose their first measurement to the column names.
+    """
+    seen = False
+    for cell in cells:
+        text = str(cell).strip()
+        if not text:
+            continue
+        try:
+            value = float(text)
+        except ValueError:
+            return False
+        if not math.isfinite(value):
+            return False
+        seen = True
+    return seen
+
+
+def _table_payload(
+    grid: List[List[str]], truncated: bool, sheet_name: str = ""
+) -> Dict[str, Any]:
+    """Assemble the shared table payload from a header row plus data rows.
+
+    CSV, TSV and XLSX all end up here, so the frontend Table, Profile, Chart and
+    Map views behave identically whatever the container.
+    """
+    headerless = bool(grid) and _is_numeric_row(grid[0])
+    if headerless:
+        columns = [f"Col {index + 1}" for index in range(len(grid[0]))]
+        rows = [list(line) for line in grid]
+    else:
+        columns = [str(cell).strip() for cell in grid[0]] if grid else []
+        rows = [list(line) for line in grid[1:]]
+    payload: Dict[str, Any] = {
+        "kind": "table",
+        "truncated": truncated,
+        "headerless": headerless,
+        "columns": columns,
+        "rows": rows,
+        "row_count_shown": len(rows),
+    }
+    if sheet_name:
+        payload["sheet_name"] = sheet_name
+    return payload
+
+
+def _collect_grid(rows: Iterable[List[str]]) -> Tuple[List[List[str]], bool]:
+    """Header row plus at most ``MAX_TABLE_ROWS`` data rows from a cell stream.
+
+    The cap is checked *before* appending, so a file holding exactly 100 data
+    rows is reported complete and only a real 101st row sets ``truncated``.
+    """
+    grid: List[List[str]] = []
+    for record in rows:
+        if _is_empty_row(record):
+            continue
+        if len(grid) > MAX_TABLE_ROWS:
+            return grid, True
+        grid.append([str(cell) for cell in record])
+    return grid, False
+
+
 def _parse_table_bytes(raw: bytes, truncated: bool, ext: str) -> Dict[str, Any]:
     """Header row plus at most 100 rows from an already bounded CSV/TSV buffer."""
     if truncated:
@@ -376,26 +471,183 @@ def _parse_table_bytes(raw: bytes, truncated: bool, ext: str) -> Dict[str, Any]:
     except csv.Error:
         pass
 
-    columns: List[str] = []
-    rows: List[List[str]] = []
-    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
-    for record in reader:
-        if not record:
-            continue
-        if not columns:
-            columns = [cell.strip() for cell in record]
-            continue
-        rows.append(record)
-        if len(rows) >= MAX_TABLE_ROWS:
-            truncated = True
-            break
+    grid, capped = _collect_grid(csv.reader(io.StringIO(text), delimiter=delimiter))
+    return _table_payload(grid, truncated or capped)
 
-    return {
-        "kind": "table",
+
+# ---------------------------------------------------------------------- XLSX
+_XLSX_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_XLSX_SHEET_RE = re.compile(r"^xl/worksheets/sheet(\d+)\.xml$")
+_XLSX_CELL_RE = re.compile(r"^([A-Z]+)")
+
+
+def _xlsx_column_index(letters: str) -> int:
+    """``A`` -> 0, ``Z`` -> 25, ``AA`` -> 26, so sparse cells stay aligned."""
+    index = 0
+    for char in letters:
+        index = index * 26 + (ord(char) - 64)
+    return index - 1
+
+
+def _xlsx_shared_strings(book: zipfile.ZipFile) -> List[str]:
+    """Values of ``xl/sharedStrings.xml``; absent in inline-string workbooks."""
+    try:
+        root = ET.fromstring(book.read("xl/sharedStrings.xml"))
+    except (KeyError, ET.ParseError):
+        return []
+    return [
+        "".join(node.text or "" for node in item.iter(_XLSX_NS + "t"))
+        for item in root.iter(_XLSX_NS + "si")
+    ]
+
+
+def _xlsx_cell_text(cell: ET.Element, shared: List[str]) -> str:
+    """Text of one cell: shared string, inline string, number, boolean, error."""
+    cell_type = (cell.get("t") or "").strip()
+    if cell_type == "inlineStr":
+        return "".join(node.text or "" for node in cell.iter(_XLSX_NS + "t"))
+    value = cell.find(_XLSX_NS + "v")
+    text = value.text if value is not None and value.text is not None else ""
+    if cell_type == "s":
+        try:
+            return shared[int(text)]
+        except (IndexError, ValueError):
+            return ""
+    if cell_type == "b":
+        return "TRUE" if text.strip() == "1" else "FALSE"
+    return text
+
+
+def _xlsx_first_sheet(book: zipfile.ZipFile) -> Tuple[str, str]:
+    """Path and display name of the first worksheet, in workbook order."""
+    paths = [name for name in book.namelist() if _XLSX_SHEET_RE.match(name)]
+    if not paths:
+        raise KeyError("xl/worksheets/sheet*.xml")
+    paths.sort(key=lambda name: int(_XLSX_SHEET_RE.match(name).group(1)))
+    name = ""
+    try:
+        workbook = ET.fromstring(book.read("xl/workbook.xml"))
+        sheet = workbook.find(f"{_XLSX_NS}sheets/{_XLSX_NS}sheet")
+        if sheet is not None:
+            name = (sheet.get("name") or "").strip()
+    except (KeyError, ET.ParseError):
+        pass
+    return paths[0], name or "Sheet 1"
+
+
+def _parse_xlsx_bytes(raw: bytes, truncated: bool) -> Dict[str, Any]:
+    """First worksheet of an ``.xlsx`` workbook as the shared table payload.
+
+    ``.xlsx`` is a ZIP of XML parts, so the shared string table and one
+    worksheet document are parsed with ``zipfile`` + ``xml.etree`` only: the
+    Table, Profile, Chart and Map views then work without any third-party
+    spreadsheet library.
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as book:
+            shared = _xlsx_shared_strings(book)
+            path, sheet_name = _xlsx_first_sheet(book)
+            worksheet = ET.fromstring(book.read(path))
+    except (zipfile.BadZipFile, KeyError, ET.ParseError, OSError) as exc:
+        logger.info("XLSX preview failed: %s", exc)
+        return {"kind": "unsupported", "reason": BAD_XLSX_REASON}
+
+    grid: List[List[str]] = []
+    capped = False
+    for row in worksheet.iter(_XLSX_NS + "row"):
+        cells = row.findall(_XLSX_NS + "c")
+        if not cells:
+            continue
+        line: List[str] = []
+        for cell in cells:
+            match = _XLSX_CELL_RE.match((cell.get("r") or "").strip())
+            index = _xlsx_column_index(match.group(1)) if match else len(line)
+            while len(line) < index:
+                line.append("")
+            line.append(_xlsx_cell_text(cell, shared))
+        if _is_empty_row(line):
+            continue
+        if len(grid) > MAX_TABLE_ROWS:
+            capped = True
+            break
+        grid.append(line)
+
+    if grid:
+        width = max(len(line) for line in grid)
+        grid = [line + [""] * (width - len(line)) for line in grid]
+    return _table_payload(grid, truncated or capped, sheet_name)
+
+
+# ------------------------------------------------------------------ notebook
+def _notebook_source(cell: Dict[str, Any]) -> str:
+    """A cell's source, which nbformat stores as a list of lines or a string."""
+    source = cell.get("source")
+    if source is None:
+        source = cell.get("input")
+    if isinstance(source, list):
+        return "".join(str(line) for line in source)
+    return str(source or "")
+
+
+def _notebook_language(notebook: Dict[str, Any]) -> str:
+    """Fence language from ``metadata``, falling back to Python."""
+    metadata = notebook.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    for key in ("kernelspec", "language_info"):
+        block = metadata.get(key)
+        block = block if isinstance(block, dict) else {}
+        for field in ("language", "name"):
+            value = str(block.get(field) or "").strip()
+            if value:
+                return value
+    return "python"
+
+
+def _parse_notebook_bytes(raw: bytes, truncated: bool) -> Dict[str, Any]:
+    """A Jupyter notebook reassembled as Markdown for the existing viewer.
+
+    Markdown cells stay verbatim and code cells become fenced blocks labelled
+    with the notebook kernel language, so the XSS-safe Rendered|Raw viewer shows
+    the narrative and the code without any notebook-specific frontend code.
+    """
+    text = _decode(raw)
+    fallback = {
+        "kind": "text",
+        "format": "markdown",
         "truncated": truncated,
-        "columns": columns,
-        "rows": rows,
-        "row_count_shown": len(rows),
+        "content": text,
+    }
+    try:
+        notebook = json.loads(text)
+    except ValueError:
+        return fallback
+    cells = notebook.get("cells") if isinstance(notebook, dict) else None
+    if not isinstance(cells, list):
+        return fallback
+
+    language = _notebook_language(notebook)
+    parts: List[str] = []
+    for cell in cells:
+        if not isinstance(cell, dict):
+            continue
+        source = _notebook_source(cell).strip("\n")
+        if not source.strip():
+            continue
+        cell_type = str(cell.get("cell_type") or "")
+        if cell_type == "markdown":
+            parts.append(source)
+        elif cell_type == "code":
+            parts.append(f"```{language}\n{source}\n```")
+        elif cell_type == "raw":
+            parts.append(f"```\n{source}\n```")
+    content = "\n\n".join(parts) or (
+        "This notebook has no text or code cells to display."
+    )
+    return {
+        "kind": "text",
+        "format": "markdown",
+        "truncated": truncated,
+        "content": content,
     }
 
 
@@ -425,6 +677,10 @@ def _render_bytes(
     """Render an already bounded buffer through the registry handler."""
     if kind == "table":
         return _parse_table_bytes(raw, truncated, file_extension(filename))
+    if kind == "xlsx":
+        return _parse_xlsx_bytes(raw, truncated)
+    if kind == "notebook":
+        return _parse_notebook_bytes(raw, truncated)
     if kind == "structured":
         return _parse_structured_bytes(raw, truncated)
     return _parse_text_bytes(raw, truncated)
@@ -630,7 +886,7 @@ def _preview_zip_member(url: str, inner: str) -> Dict[str, Any]:
     if kind in ("unsupported", "zip"):
         return {
             "kind": "unsupported",
-            "reason": UNSUPPORTED_BINARY_REASON,
+            "reason": _unsupported_reason(inner),
             "inner_path": inner,
         }
 
@@ -722,7 +978,7 @@ def build_preview(url: Any, name: Any = "", inner: Any = "") -> Dict[str, Any]:
     kind, limit = resolve_preview_spec(filename)
     logger.debug("Preview %s (%s)", filename, kind)
 
-    if kind in ("table", "structured", "text"):
+    if kind in ("table", "xlsx", "notebook", "structured", "text"):
         return _preview_bytes(target, kind, limit, filename)
     if kind == "zip":
         return _preview_zip(target)
@@ -730,7 +986,7 @@ def build_preview(url: Any, name: Any = "", inner: Any = "") -> Dict[str, Any]:
         return {"kind": "image", "image_url": target}
     if kind == "pdf":
         return {"kind": "pdf", "pdf_url": target}
-    return {"kind": "unsupported", "reason": UNSUPPORTED_BINARY_REASON}
+    return {"kind": "unsupported", "reason": _unsupported_reason(filename)}
 
 
 

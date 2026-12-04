@@ -51,7 +51,13 @@ from ..models import (
     to_date_string,
     unique,
 )
-from . import STATUS_ERROR, STATUS_OK, STATUS_RATE_LIMITED, FetchResult
+from . import (
+    STATUS_ERROR,
+    STATUS_OK,
+    STATUS_RATE_LIMITED,
+    FetchResult,
+    _retry_after,
+)
 
 logger = logging.getLogger("enac_it4r.harvester")
 
@@ -143,14 +149,6 @@ def _curl_get(url: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     except ValueError as exc:
         logger.error("Infoscience: curl fallback returned invalid JSON: %s", exc)
         return None
-
-
-def _retry_after(response: requests.Response) -> int:
-    raw = response.headers.get("Retry-After")
-    try:
-        return int(float(raw)) if raw is not None else 0
-    except (TypeError, ValueError):
-        return 0
 
 
 def _request_page(

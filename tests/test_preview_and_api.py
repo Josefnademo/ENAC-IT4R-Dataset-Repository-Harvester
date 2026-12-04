@@ -21,13 +21,17 @@ from backend import preview
 from backend import storage as storage_module
 from backend.models import HarvestRecord
 from backend.preview import (
+    ARCHIVE_UNSUPPORTED_REASON,
     MAX_INNER_PDF_BYTES,
+    MAX_INNER_XLSX_BYTES,
     STRUCTURED_BYTE_LIMIT,
     TABULAR_BYTE_LIMIT,
     TEXT_BYTE_LIMIT,
     PreviewError,
+    _parse_notebook_bytes,
     _parse_structured_bytes,
     _parse_table_bytes,
+    _parse_xlsx_bytes,
     build_preview,
     resolve_preview_spec,
     supported_preview_extensions,
@@ -38,6 +42,9 @@ from backend.storage import Storage
 
 ZIP_URL = "https://zenodo.org/api/records/1/files/FigureData.zip"
 CSV_URL = "https://zenodo.org/api/records/1/files/a.csv"
+XLSX_URL = "https://zenodo.org/api/records/1/files/measurements.xlsx"
+NOTEBOOK_URL = "https://zenodo.org/api/records/1/files/analysis.ipynb"
+_XLSX_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 
 
 def _zip_bytes(files):
@@ -60,6 +67,83 @@ def _local_zip(payload):
         _remote_zip_size=mock.Mock(return_value=len(payload)),
         _HttpRangeFile=fake_range_file,
     )
+
+
+def _xlsx_column(index: int) -> str:
+    """``0`` -> ``A``, ``25`` -> ``Z``, ``26`` -> ``AA`` (spreadsheet letters)."""
+    letters = ""
+    index += 1
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        letters = chr(65 + remainder) + letters
+    return letters
+
+
+def _xlsx_bytes(grid, sheet_name="Data"):
+    """Build a minimal single-sheet workbook the stdlib previewer can parse.
+
+    ``None`` leaves a hole in a row (cell references keep later columns aligned),
+    ``("inline", text)`` writes an inline string and ``("bool", value)`` a
+    boolean cell, so every ``_xlsx_cell_text`` branch is covered.
+    """
+    shared, rows = [], []
+    for row_index, line in enumerate(grid, start=1):
+        cells = []
+        for column_index, value in enumerate(line):
+            if value is None:
+                continue
+            ref = _xlsx_column(column_index) + str(row_index)
+            if isinstance(value, tuple) and value[0] == "inline":
+                cells.append(
+                    f'<c r="{ref}" t="inlineStr"><is><t>{value[1]}</t></is></c>'
+                )
+            elif isinstance(value, tuple) and value[0] == "bool":
+                cells.append(f'<c r="{ref}" t="b"><v>{1 if value[1] else 0}</v></c>')
+            elif isinstance(value, str):
+                shared.append(value)
+                cells.append(f'<c r="{ref}" t="s"><v>{len(shared) - 1}</v></c>')
+            else:
+                cells.append(f'<c r="{ref}"><v>{value}</v></c>')
+        rows.append(f'<row r="{row_index}">' + "".join(cells) + "</row>")
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as book:
+        book.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{_XLSX_NS}"><sheets>'
+            f'<sheet name="{sheet_name}" sheetId="1"/></sheets></workbook>',
+        )
+        book.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet xmlns="{_XLSX_NS}"><sheetData>'
+            + "".join(rows)
+            + "</sheetData></worksheet>",
+        )
+        if shared:
+            items = "".join(f"<si><t>{text}</t></si>" for text in shared)
+            book.writestr(
+                "xl/sharedStrings.xml", f'<sst xmlns="{_XLSX_NS}">' + items + "</sst>"
+            )
+    return buffer.getvalue()
+
+
+NOTEBOOK = {
+    "cells": [
+        {
+            "cell_type": "markdown",
+            "source": ["# Field survey\n", "\n", "Soil pH, in situ."],
+        },
+        {
+            "cell_type": "code",
+            "source": ["import numpy as np\n", "print(np.pi)"],
+            "outputs": [],
+        },
+        {"cell_type": "code", "source": ""},
+    ],
+    "metadata": {"kernelspec": {"language": "python", "name": "python3"}},
+    "nbformat": 4,
+    "nbformat_minor": 5,
+}
 
 
 def _record() -> HarvestRecord:
@@ -122,6 +206,9 @@ class PreviewValidationTests(unittest.TestCase):
             "README.rst": ("text", TEXT_BYTE_LIMIT),
             "paper.pdf": ("pdf", MAX_INNER_PDF_BYTES),
             "data.csv": ("table", TABULAR_BYTE_LIMIT),
+            "data.tsv": ("table", TABULAR_BYTE_LIMIT),
+            "measurements.xlsx": ("xlsx", MAX_INNER_XLSX_BYTES),
+            "analysis.ipynb": ("notebook", STRUCTURED_BYTE_LIMIT),
             "meta.json": ("structured", STRUCTURED_BYTE_LIMIT),
             "map.geojson": ("structured", STRUCTURED_BYTE_LIMIT),
             "archive.zip": ("zip", 0),
@@ -138,7 +225,17 @@ class PreviewValidationTests(unittest.TestCase):
 
     def test_supported_preview_extensions(self) -> None:
         extensions = supported_preview_extensions()
-        for token in (".py", ".pdf", ".csv", ".zip", "makefile", "license"):
+        for token in (
+            ".py",
+            ".pdf",
+            ".csv",
+            ".tsv",
+            ".xlsx",
+            ".ipynb",
+            ".zip",
+            "makefile",
+            "license",
+        ):
             self.assertIn(token, extensions)
         self.assertNotIn(".nc", extensions)
         self.assertEqual(extensions, sorted(extensions))
@@ -166,6 +263,82 @@ class ByteParserTests(unittest.TestCase):
         self.assertEqual(payload["rows"], [["1", "2"]])
         self.assertTrue(payload["truncated"])
 
+    def test_headerless_table_gets_synthetic_columns(self) -> None:
+        payload = _parse_table_bytes(
+            b"1901200000000,8.3321e-09\n1901200000001,8.4\n", False, ".csv"
+        )
+        self.assertTrue(payload["headerless"])
+        self.assertEqual(payload["columns"], ["Col 1", "Col 2"])
+        self.assertEqual(
+            payload["rows"],
+            [["1901200000000", "8.3321e-09"], ["1901200000001", "8.4"]],
+        )
+
+    def test_text_header_is_not_mistaken_for_data(self) -> None:
+        payload = _parse_table_bytes(b"site,value\nA,1.5\n", False, ".csv")
+        self.assertFalse(payload["headerless"])
+        self.assertEqual(payload["columns"], ["site", "value"])
+
+    def test_exactly_max_rows_is_reported_complete(self) -> None:
+        body = "a,b\n" + "".join(f"{index},{index * 2}\n" for index in range(100))
+        payload = _parse_table_bytes(body.encode("utf-8"), False, ".csv")
+        self.assertEqual(payload["row_count_shown"], 100)
+        self.assertFalse(payload["truncated"])
+
+    def test_one_row_past_the_cap_is_truncated(self) -> None:
+        body = "a,b\n" + "".join(f"{index},{index * 2}\n" for index in range(101))
+        payload = _parse_table_bytes(body.encode("utf-8"), False, ".csv")
+        self.assertEqual(payload["row_count_shown"], 100)
+        self.assertTrue(payload["truncated"])
+
+    def test_xlsx_workbook_is_parsed_without_dependencies(self) -> None:
+        raw = _xlsx_bytes(
+            [
+                ["site", "pH", "sampled"],
+                ["A", 7.1, ("bool", True)],
+                [None, 6.8, ("bool", False)],
+                [("inline", "C"), None, 7.0],
+            ],
+            sheet_name="Measurements",
+        )
+        payload = _parse_xlsx_bytes(raw, False)
+        self.assertEqual(payload["kind"], "table")
+        self.assertEqual(payload["sheet_name"], "Measurements")
+        self.assertEqual(payload["columns"], ["site", "pH", "sampled"])
+        self.assertEqual(
+            payload["rows"],
+            [["A", "7.1", "TRUE"], ["", "6.8", "FALSE"], ["C", "", "7.0"]],
+        )
+        self.assertFalse(payload["headerless"])
+
+    def test_xlsx_headerless_sheet_keeps_first_row(self) -> None:
+        payload = _parse_xlsx_bytes(_xlsx_bytes([[1, 2], [3, 4]]), False)
+        self.assertTrue(payload["headerless"])
+        self.assertEqual(payload["columns"], ["Col 1", "Col 2"])
+        self.assertEqual(payload["rows"], [["1", "2"], ["3", "4"]])
+
+    def test_corrupt_xlsx_degrades_to_a_reason(self) -> None:
+        payload = _parse_xlsx_bytes(b"definitely not a workbook", False)
+        self.assertEqual(payload["kind"], "unsupported")
+        self.assertIn("spreadsheet", payload["reason"].lower())
+
+    def test_notebook_bytes_become_markdown(self) -> None:
+        payload = _parse_notebook_bytes(json.dumps(NOTEBOOK).encode("utf-8"), False)
+        self.assertEqual(payload["kind"], "text")
+        self.assertEqual(payload["format"], "markdown")
+        self.assertIn("# Field survey", payload["content"])
+        self.assertIn("```python\nimport numpy as np\nprint(np.pi)\n```", payload["content"])
+        self.assertEqual(payload["content"].count("```"), 2)
+
+    def test_notebook_language_fallback_and_fallback_payload(self) -> None:
+        notebook = {"cells": [{"cell_type": "raw", "source": "plain output"}]}
+        payload = _parse_notebook_bytes(json.dumps(notebook).encode("utf-8"), False)
+        self.assertIn("```\nplain output\n```", payload["content"])
+
+        broken = _parse_notebook_bytes(b"not json at all", False)
+        self.assertEqual(broken["format"], "markdown")
+        self.assertEqual(broken["content"], "not json at all")
+
     def test_structured_json_and_geojson(self) -> None:
         json_payload = _parse_structured_bytes(b'{"a": 1}', False)
         self.assertEqual(json_payload["kind"], "json")
@@ -188,6 +361,12 @@ class ZipMemberTests(unittest.TestCase):
         "code/plot.py": b"print('hello')\n",
         "docs/report.pdf": b"%PDF-1.4 fake pdf bytes",
         "img/logo.png": b"\x89PNG\r\n\x1a\nfake",
+        "tables/measurements.xlsx": _xlsx_bytes(
+            [["site", "pH"], ["A", 7.1], ["B", 6.8]]
+        ),
+        "notebooks/analysis.ipynb": json.dumps(NOTEBOOK).encode("utf-8"),
+        "archives/nested.zip": _zip_bytes({"inner.csv": b"a,b\n1,2\n"}),
+        "archives/raw.tar.gz": b"\x1f\x8b\x08\x00fake gzip bytes",
     }
 
     def setUp(self) -> None:
@@ -239,6 +418,34 @@ class ZipMemberTests(unittest.TestCase):
         self.assertEqual(payload["kind"], "image")
         self.assertTrue(payload["image_url"].startswith("data:image/png;base64,"))
         self.assertTrue(payload["from_zip"])
+
+
+    def test_xlsx_member_is_parsed_as_table(self) -> None:
+        with _local_zip(self.payload):
+            payload = build_preview(
+                ZIP_URL, "FigureData.zip", inner="tables/measurements.xlsx"
+            )
+        self.assertEqual(payload["kind"], "table")
+        self.assertEqual(payload["columns"], ["site", "pH"])
+        self.assertEqual(payload["rows"], [["A", "7.1"], ["B", "6.8"]])
+        self.assertEqual(payload["inner_path"], "tables/measurements.xlsx")
+
+    def test_notebook_member_renders_as_markdown(self) -> None:
+        with _local_zip(self.payload):
+            payload = build_preview(
+                ZIP_URL, "FigureData.zip", inner="notebooks/analysis.ipynb"
+            )
+        self.assertEqual(payload["kind"], "text")
+        self.assertEqual(payload["format"], "markdown")
+        self.assertIn("```python", payload["content"])
+
+    def test_nested_archive_members_report_the_archive_reason(self) -> None:
+        for inner in ("archives/nested.zip", "archives/raw.tar.gz"):
+            with self.subTest(inner=inner), _local_zip(self.payload):
+                payload = build_preview(ZIP_URL, "FigureData.zip", inner=inner)
+                preview._remote_zip_size.assert_not_called()
+            self.assertEqual(payload["kind"], "unsupported")
+            self.assertEqual(payload["reason"], ARCHIVE_UNSUPPORTED_REASON)
 
 
     def test_missing_member_is_404(self) -> None:
@@ -300,6 +507,39 @@ class DirectPreviewTests(unittest.TestCase):
             table = build_preview(CSV_URL, "a.csv")
         self.assertEqual(table["kind"], "table")
         self.assertEqual(table["columns"], ["a", "b"])
+
+    def test_xlsx_and_notebook_dispatch(self) -> None:
+        with mock.patch.object(
+            preview,
+            "_fetch_bytes",
+            return_value=(_xlsx_bytes([["site", "pH"], ["A", 7.1]]), False),
+        ):
+            book = build_preview(XLSX_URL, "measurements.xlsx")
+        self.assertEqual(book["kind"], "table")
+        self.assertEqual(book["columns"], ["site", "pH"])
+        self.assertEqual(book["rows"], [["A", "7.1"]])
+
+        with mock.patch.object(
+            preview,
+            "_fetch_bytes",
+            return_value=(json.dumps(NOTEBOOK).encode("utf-8"), False),
+        ):
+            notebook = build_preview(NOTEBOOK_URL, "analysis.ipynb")
+        self.assertEqual(notebook["kind"], "text")
+        self.assertEqual(notebook["format"], "markdown")
+        self.assertIn("# Field survey", notebook["content"])
+
+    def test_direct_archives_are_reported_without_fetching(self) -> None:
+        for name in ("bundle.tar.gz", "bundle.tgz", "bundle.rar", "bundle.7z"):
+            with self.subTest(name=name), mock.patch.object(
+                preview, "_fetch_bytes"
+            ) as fetch:
+                payload = build_preview(
+                    f"https://zenodo.org/api/records/1/files/{name}", name
+                )
+                fetch.assert_not_called()
+            self.assertEqual(payload["kind"], "unsupported")
+            self.assertEqual(payload["reason"], ARCHIVE_UNSUPPORTED_REASON)
 
     def test_unsupported_extension(self) -> None:
         payload = build_preview(

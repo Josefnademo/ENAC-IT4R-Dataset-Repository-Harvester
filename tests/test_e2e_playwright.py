@@ -5,7 +5,9 @@ from __future__ import annotations
 import tempfile
 import threading
 import unittest
+from datetime import date
 from pathlib import Path
+from typing import List
 from unittest import mock
 
 from backend import preview
@@ -25,9 +27,18 @@ except ImportError:  # pragma: no cover - exercised whenever Playwright is absen
 CSV_URL = "https://zenodo.org/api/records/1/files/a.csv"
 CSV_PAYLOAD = b"name,value\nalpha,1\nbeta,2\n"
 
+#: Chromium reports the missing favicon as a console error; the dashboard ships none.
+IGNORED_CONSOLE_ERRORS = ("favicon.ico",)
+
 
 def _record() -> HarvestRecord:
-    """The single record rendered by the dashboard during the test."""
+    """The single record rendered by the dashboard during the test.
+
+    Both dates are *today*, so the record always falls inside the dashboard's
+    default seven-day window: a hard-coded date would silently age out of it and
+    the card would never render, whatever day the suite runs on.
+    """
+    today = date.today().isoformat()
     return HarvestRecord(
         canonical_id="10.5281/zenodo.1",
         source_id="zenodo-1",
@@ -37,7 +48,8 @@ def _record() -> HarvestRecord:
         title="Coastal sensor measurements",
         abstract="A small dataset used by the end-to-end test.",
         doi="10.5281/zenodo.1",
-        publication_date="2026-01-02",
+        publication_date=today,
+        created_date=today,
         keywords=["eeg", "sensors"],
         file_summary={
             "count": 1,
@@ -55,6 +67,19 @@ def _record() -> HarvestRecord:
             ],
         },
     )
+
+
+def _record_console_errors(errors: List[str]):
+    """Return a ``console`` listener that keeps genuine errors only."""
+
+    def listener(message) -> None:
+        if message.type != "error":
+            return
+        if any(token in message.text for token in IGNORED_CONSOLE_ERRORS):
+            return
+        errors.append(message.text)
+
+    return listener
 
 
 @unittest.skipUnless(PLAYWRIGHT_AVAILABLE, "playwright not installed")
@@ -94,9 +119,15 @@ class DashboardE2ETests(unittest.TestCase):
         self.tempdir.cleanup()
 
     def test_cards_search_badges_and_preview_modal(self) -> None:
+        console_errors: List[str] = []
+        page_errors: List[str] = []
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch()
             page = browser.new_page()
+            # The listeners are attached before the first navigation, so a failure
+            # while the dashboard boots is caught too, not only the overlay ones.
+            page.on("console", _record_console_errors(console_errors))
+            page.on("pageerror", lambda error: page_errors.append(str(error)))
             try:
                 page.goto(self.base + "/", wait_until="load")
                 page.wait_for_selector(".dataset-card")
@@ -122,15 +153,60 @@ class DashboardE2ETests(unittest.TestCase):
                 page.click("[data-preview-id]")
                 page.wait_for_selector("#preview-modal:not([hidden])")
                 page.wait_for_selector("#preview-body .preview-table")
+                # ``text_content()`` reads the DOM, not the CSS-uppercased render.
                 self.assertEqual(
-                    page.locator("#preview-body th").nth(1).inner_text(), "name"
+                    page.locator("#preview-body th").nth(1).text_content(), "name"
                 )
 
+                # Profile view: one row per column, re-rendered from the same
+                # cached payload (so no request, no new console output).
+                page.click('#preview-body [data-table-view="profile"]')
+                page.wait_for_selector("#preview-body .preview-profile-table")
+                headers = page.locator(
+                    "#preview-body .preview-profile-table thead th"
+                )
+                self.assertEqual(headers.count(), 5)
+                self.assertEqual(headers.nth(0).text_content(), "Column")
+                profile_rows = page.locator(
+                    "#preview-body .preview-profile-table tbody tr"
+                )
+                self.assertEqual(profile_rows.count(), 2)
+                self.assertEqual(
+                    profile_rows.nth(1).locator("td").nth(1).text_content(),
+                    "numeric",
+                )
+
+                # Chart view: inline SVG, no chart library, both axes titled.
+                page.click('#preview-body [data-table-view="chart"]')
+                page.wait_for_selector("#preview-body .preview-chart-svg")
+                self.assertEqual(
+                    page.locator("#preview-body .preview-chart-svg").count(), 1
+                )
+                self.assertGreaterEqual(
+                    page.locator("#preview-body .preview-chart-line").count(), 1
+                )
+                self.assertEqual(
+                    page.locator("#preview-body .preview-chart-title").count(), 2
+                )
+                # Only "value" is numeric, so it is the single Y candidate.
+                self.assertEqual(page.locator("#preview-chart-y option").count(), 1)
+                self.assertEqual(page.locator("#preview-chart-y").input_value(), "1")
+
+                # Back on the Table tab, then Escape closes the overlay.
+                page.locator("#preview-body [data-table-view]").first.click()
+                page.wait_for_selector(
+                    "#preview-body .preview-table:not(.preview-profile-table)"
+                )
                 page.keyboard.press("Escape")
-                page.wait_for_selector("#preview-modal[hidden]")
+                # ``state="hidden"`` : the selector still matches, the box is gone.
+                page.wait_for_selector("#preview-modal", state="hidden")
                 self.assertTrue(page.is_hidden("#preview-modal"))
             finally:
                 browser.close()
+
+        # Zero tolerance: an overlay that logs errors is broken even when it paints.
+        self.assertEqual(console_errors, [])
+        self.assertEqual(page_errors, [])
 
 
 if __name__ == "__main__":

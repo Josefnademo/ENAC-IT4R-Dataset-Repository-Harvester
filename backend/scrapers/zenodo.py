@@ -42,7 +42,13 @@ from ..models import (
     to_date_string,
     unique,
 )
-from . import STATUS_ERROR, STATUS_OK, STATUS_RATE_LIMITED, FetchResult
+from . import (
+    STATUS_ERROR,
+    STATUS_OK,
+    STATUS_RATE_LIMITED,
+    FetchResult,
+    _retry_after,
+)
 
 logger = logging.getLogger("enac_it4r.harvester")
 
@@ -296,14 +302,6 @@ def _rate_limit_remaining(response: requests.Response) -> Optional[int]:
         return int(raw) if raw is not None else None
     except (TypeError, ValueError):
         return None
-
-
-def _retry_after(response: requests.Response) -> int:
-    raw = response.headers.get("Retry-After")
-    try:
-        return int(float(raw)) if raw is not None else 0
-    except (TypeError, ValueError):
-        return 0
 
 
 # ---------------------------------------------------------------------------

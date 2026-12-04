@@ -16,10 +16,14 @@ var MAX_PREVIEW_CACHE = 40;
 var PREVIEW_CHART_MAX_POINTS = 100;
 /* Core formats used only until /api/data delivers the backend registry. */
 var FALLBACK_PREVIEW_EXTENSIONS = [
-  ".csv", ".tsv", ".json", ".geojson", ".txt", ".md", ".rst", ".yml", ".yaml",
-  ".toml", ".py", ".sh", ".js", ".ts", ".pdf", ".zip",
+  ".csv", ".tsv", ".xlsx", ".ipynb", ".json", ".geojson", ".txt", ".md", ".rst",
+  ".yml", ".yaml", ".toml", ".py", ".sh", ".js", ".ts", ".pdf", ".zip",
   ".png", ".jpg", ".jpeg", ".webp", ".svg"
 ];
+/* Coordinate and date detection shared by the Profile and Map views. */
+var PREVIEW_LAT_RE = /^lat(itude)?$/i;
+var PREVIEW_LON_RE = /^lon(g|gitude)?$|^lng$/i;
+var PREVIEW_DATE_RE = /^\d{4}-\d{2}-\d{2}/;
 /* A PDF extracted from a ZIP is shown through a Blob URL that must be revoked. */
 var previewObjectUrl = null;
 
@@ -32,6 +36,8 @@ var previewState = {
   entry: null,
   chartX: null,
   chartY: null,
+  chartType: null,
+  logY: false,
   token: 0,
   map: null
 };
@@ -89,21 +95,32 @@ function initPreview() {
     }
     var tableView = event.target.closest("[data-table-view]");
     if (tableView) {
-      previewState.view = tableView.getAttribute("data-table-view") === "chart" ? "chart" : "";
+      previewState.view = tableView.getAttribute("data-table-view") || "";
       renderPreviewPayload(previewState.payload, previewState.entry);
     }
   });
   previewEls.body.addEventListener("change", function (event) {
     var axis = event.target.closest("[data-chart-axis]");
-    if (!axis) {
+    if (axis) {
+      if (axis.getAttribute("data-chart-axis") === "x") {
+        previewState.chartX = Number(axis.value);
+      } else {
+        previewState.chartY = Number(axis.value);
+      }
+      renderPreviewPayload(previewState.payload, previewState.entry);
       return;
     }
-    if (axis.getAttribute("data-chart-axis") === "x") {
-      previewState.chartX = Number(axis.value);
-    } else {
-      previewState.chartY = Number(axis.value);
+    var chartType = event.target.closest("[data-chart-type]");
+    if (chartType) {
+      previewState.chartType = chartType.value === "scatter" ? "scatter" : "line";
+      renderPreviewPayload(previewState.payload, previewState.entry);
+      return;
     }
-    renderPreviewPayload(previewState.payload, previewState.entry);
+    var logToggle = event.target.closest("[data-chart-log]");
+    if (logToggle) {
+      previewState.logY = !!logToggle.checked;
+      renderPreviewPayload(previewState.payload, previewState.entry);
+    }
   });
 }
 
@@ -130,6 +147,36 @@ function previewEntries(item) {
 function canPreview(item) {
   var files = (item && item.file_summary) || {};
   return previewEntries(item).length > 0 || Number(files.count || 0) > 0;
+}
+
+/** Priority ladder for the file opened first: narrative, then data, then media.
+    Index 0 of the upstream inventory is often a multi-gigabyte archive, which
+    tells the visitor nothing about the dataset. */
+function pickDefaultPreviewIndex(entries) {
+  var ladder = [
+    function (ext, name) { return ext === ".md" && /readme/i.test(name); },
+    function (ext) { return ext === ".md"; },
+    function (ext) { return ext === ".geojson"; },
+    function (ext) { return ext === ".csv" || ext === ".tsv" || ext === ".xlsx"; },
+    function (ext) { return ext === ".ipynb"; },
+    function (ext) { return ext === ".json"; },
+    function (ext) {
+      return ext === ".png" || ext === ".jpg" || ext === ".jpeg" ||
+        ext === ".webp" || ext === ".svg";
+    },
+    function (ext) { return ext === ".pdf"; },
+    function (ext) { return ext === ".zip"; },
+    function (ext) { return ext === ".txt"; }
+  ];
+  for (var step = 0; step < ladder.length; step += 1) {
+    for (var i = 0; i < entries.length; i += 1) {
+      var name = String((entries[i] && entries[i].key) || "");
+      if (name && name.slice(-1) !== "/" && ladder[step](previewExtension(name), name)) {
+        return i;
+      }
+    }
+  }
+  return 0;
 }
 
 /** Card footer trigger: only exists when the record reports files to inspect. */
@@ -190,7 +237,7 @@ async function openPreview(item) {
   var entries = previewEntries(item);
   previewState.item = item;
   previewState.entries = entries;
-  previewState.index = 0;
+  previewState.index = pickDefaultPreviewIndex(entries);
   var token = (previewState.token += 1);
   destroyPreviewMap();
 
@@ -203,7 +250,7 @@ async function openPreview(item) {
   previewEls.close.focus();
 
   if (entries.length) {
-    loadPreviewFile(0, "");
+    loadPreviewFile(previewState.index, "");
     return;
   }
 
@@ -226,13 +273,14 @@ async function openPreview(item) {
     cachePreviewInventory(item, payload.file_summary || {});
     entries = previewEntries(item);
     previewState.entries = entries;
+    previewState.index = pickDefaultPreviewIndex(entries);
     populatePreviewSelect(entries);
     if (!entries.length) {
       previewEls.body.innerHTML =
         '<div class="preview-notice">No downloadable files are attached to this record.</div>';
       return;
     }
-    loadPreviewFile(0, "");
+    loadPreviewFile(previewState.index, "");
   } catch (error) {
     if (token !== previewState.token) {
       return;
@@ -297,6 +345,8 @@ async function loadPreviewFile(index, innerPath) {
   previewState.entry = entry;
   previewState.chartX = null;
   previewState.chartY = null;
+  previewState.chartType = null;
+  previewState.logY = false;
   destroyPreviewMap();
   releasePreviewPdf();
 
@@ -387,8 +437,13 @@ function renderPreviewPayload(payload, entry) {
 
   if (kind === "table") {
     bindPreviewTableFilter();
+    if (previewState.view === "map") {
+      mountPreviewMap(previewTableGeojson(payload));
+    }
   } else if (kind === "geojson") {
     mountPreviewMap(payload.geojson);
+  } else if (kind === "zip") {
+    bindPreviewZipFilter();
   }
 }
 
@@ -403,7 +458,8 @@ function renderPreviewInnerBar(entry, innerPath) {
   "</div>";
 }
 
-/** CSV/TSV: sticky header, row numbers, row filter, 100-row cap, quick chart. */
+/** Tabular payload: Table (default), Profile, Chart and Map over the loaded
+    rows, whatever the container (CSV, TSV or XLSX spreadsheet). */
 function renderPreviewTable(payload, entry) {
   var columns = asArray(payload.columns);
   var rows = asArray(payload.rows);
@@ -413,33 +469,69 @@ function renderPreviewTable(payload, entry) {
   }
 
   var numeric = previewNumericColumns(columns, rows);
-  var hasChart = numeric.length > 0 && rows.length >= 2;
-  var chart = hasChart && previewState.view === "chart";
+  var views = [{ value: "", label: "Table" }, { value: "profile", label: "Profile" }];
+  if (numeric.length > 0 && rows.length >= 2) {
+    views.push({ value: "chart", label: "Chart" });
+  }
+  if (previewCoordinateColumns(columns, numeric, rows)) {
+    views.push({ value: "map", label: "Map" });
+  }
+  var view = previewViewState(views);
 
   var banner = payload.truncated
-    ? "Preview limited to the first 256 KB and at most 100 rows. Download the original file for the complete dataset."
+    ? "Bounded preview: the first 100 rows of a partial read. Download the original file for the complete dataset."
     : "Showing all " + rows.length + " row(s).";
-
-  var tools = '<div class="preview-tools">';
-  if (hasChart) {
-    tools += '<div class="preview-view-toggle" role="group" aria-label="Table or chart">' +
-      '<button type="button" data-table-view="table" class="' +
-        (chart ? "" : "is-active") + '">Table</button>' +
-      '<button type="button" data-table-view="chart" class="' +
-        (chart ? "is-active" : "") + '">Quick Chart</button>' +
-    "</div>";
+  if (payload.sheet_name) {
+    banner += " Worksheet: " + payload.sheet_name + ".";
   }
-  if (chart) {
-    tools += renderPreviewChartAxes(columns, numeric);
-  } else {
+  if (payload.headerless) {
+    banner += " No header row detected: column names were generated from the data.";
+  }
+
+  var tools = '<div class="preview-tools">' + renderPreviewViewToggle(views, view);
+  if (view === "chart") {
+    tools += renderPreviewChartControls(columns, rows);
+  } else if (view === "") {
     tools += '<input type="search" id="preview-row-filter" class="preview-filter-input" ' +
       'placeholder="Filter rows\u2026" aria-label="Filter table rows">' +
       '<span class="preview-filter-count" id="preview-row-count"></span>';
   }
   tools += "</div>";
 
-  return '<div class="preview-banner">' + escapeHtml(banner) + "</div>" + tools +
-    (chart ? renderPreviewChart(columns, rows) : renderPreviewTableBody(columns, rows));
+  var body;
+  if (view === "profile") {
+    body = renderPreviewProfile(columns, rows);
+  } else if (view === "chart") {
+    body = renderPreviewChart(columns, rows);
+  } else if (view === "map") {
+    body = renderPreviewTabularMapShell(columns, rows);
+  } else {
+    body = renderPreviewTableBody(columns, rows);
+  }
+  return '<div class="preview-banner">' + escapeHtml(banner) + "</div>" + tools + body;
+}
+
+/** Keep the current tab only while it is still offered for this payload. */
+function previewViewState(views) {
+  for (var i = 0; i < views.length; i += 1) {
+    if (views[i].value === previewState.view) {
+      return previewState.view;
+    }
+  }
+  previewState.view = "";
+  return "";
+}
+
+/** Pill group shared by every tabular view. */
+function renderPreviewViewToggle(views, active) {
+  var html = '<div class="preview-view-toggle" role="group" ' +
+    'aria-label="Table, profile, chart or map">';
+  for (var i = 0; i < views.length; i += 1) {
+    html += '<button type="button" data-table-view="' + escapeHtml(views[i].value) +
+      '" class="' + (views[i].value === active ? "is-active" : "") + '">' +
+      escapeHtml(views[i].label) + "</button>";
+  }
+  return html + "</div>";
 }
 
 function renderPreviewTableBody(columns, rows) {
@@ -495,6 +587,246 @@ function bindPreviewTableFilter() {
     input.addEventListener("input", apply);
   }
   apply();
+}
+
+/* ----------------------------------------------------------- column profile */
+/** Type, coverage and a one-line summary for every column of the loaded rows. */
+function previewColumnProfiles(columns, rows) {
+  var profiles = [];
+  for (var c = 0; c < columns.length; c += 1) {
+    var seen = 0;
+    var numbers = [];
+    var texts = [];
+    var counts = Object.create(null);
+    for (var r = 0; r < rows.length; r += 1) {
+      var text = rows[r][c] === null || rows[r][c] === undefined
+        ? ""
+        : String(rows[r][c]).trim();
+      if (!text) {
+        continue;
+      }
+      seen += 1;
+      texts.push(text);
+      counts[text] = (counts[text] || 0) + 1;
+      var number = previewNumber(text);
+      if (number !== null) {
+        numbers.push(number);
+      }
+    }
+    var name = String(columns[c] === null || columns[c] === undefined ? "" : columns[c]);
+    var kind = "text";
+    if (seen && numbers.length / seen >= 0.6) {
+      kind = previewCoordinateName(name, numbers) ? "coordinate" : "numeric";
+    } else if (previewDateShare(texts) >= 0.6) {
+      kind = "date";
+    }
+    profiles.push({
+      name: name,
+      kind: kind,
+      seen: seen,
+      missing: rows.length ? Math.round(((rows.length - seen) / rows.length) * 100) : 0,
+      summary: previewProfileSummary(kind, numbers, texts, counts)
+    });
+  }
+  return profiles;
+}
+
+/** A latitude/longitude column name whose values stay inside its range. */
+function previewCoordinateName(name, numbers) {
+  var text = String(name || "").trim();
+  var latitude = PREVIEW_LAT_RE.test(text);
+  var longitude = PREVIEW_LON_RE.test(text);
+  if (!latitude && !longitude) {
+    return false;
+  }
+  var limit = latitude ? 90 : 180;
+  for (var i = 0; i < numbers.length; i += 1) {
+    if (Math.abs(numbers[i]) > limit) {
+      return false;
+    }
+  }
+  return numbers.length > 0;
+}
+
+function previewDateShare(texts) {
+  if (!texts.length) {
+    return 0;
+  }
+  var hits = 0;
+  for (var i = 0; i < texts.length; i += 1) {
+    if (PREVIEW_DATE_RE.test(texts[i])) {
+      hits += 1;
+    }
+  }
+  return hits / texts.length;
+}
+
+/** Compact profiling table: the fastest way to triage an unfamiliar dataset. */
+function renderPreviewProfile(columns, rows) {
+  var profiles = previewColumnProfiles(columns, rows);
+  var body = "";
+  for (var i = 0; i < profiles.length; i += 1) {
+    var profile = profiles[i];
+    body += "<tr>" +
+      '<td title="' + escapeHtml(profile.name) + '">' + escapeHtml(profile.name) + "</td>" +
+      '<td><span class="preview-ext">' + escapeHtml(profile.kind) + "</span></td>" +
+      '<td class="preview-amount">' + profile.seen + "</td>" +
+      '<td class="preview-amount">' + profile.missing + "%</td>" +
+      '<td title="' + escapeHtml(profile.summary) + '">' +
+        escapeHtml(profile.summary) + "</td>" +
+      "</tr>";
+  }
+  return '<div class="preview-table-wrap"><table class="preview-table preview-profile-table">' +
+    "<thead><tr><th>Column</th><th>Type</th><th>Non-empty</th><th>Missing</th>" +
+    "<th>Summary</th></tr></thead><tbody>" +
+    (body || '<tr><td class="preview-empty" colspan="5">No column to profile</td></tr>') +
+    "</tbody></table></div>" +
+    '<p class="preview-status">' + profiles.length + " column(s) profiled over " +
+    rows.length + " row(s). Types are inferred from the previewed rows only.</p>";
+}
+
+
+function previewProfileSummary(kind, numbers, texts, counts) {
+  if (!texts.length) {
+    return "empty";
+  }
+  if (kind === "numeric" || kind === "coordinate") {
+    return previewNumberSummary(numbers);
+  }
+  if (kind === "date") {
+    return previewDateRange(texts);
+  }
+  return previewValueSummary(texts, counts);
+}
+
+function previewNumberSummary(numbers) {
+  if (!numbers.length) {
+    return "no numeric value";
+  }
+  var min = numbers[0];
+  var max = numbers[0];
+  var sum = 0;
+  for (var i = 0; i < numbers.length; i += 1) {
+    min = Math.min(min, numbers[i]);
+    max = Math.max(max, numbers[i]);
+    sum += numbers[i];
+  }
+  return "min " + previewChartNumber(min) + " \u00b7 mean " +
+    previewChartNumber(sum / numbers.length) + " \u00b7 max " + previewChartNumber(max);
+}
+
+function previewValueSummary(texts, counts) {
+  var values = Object.keys(counts);
+  values.sort(function (left, right) {
+    return counts[right] - counts[left] || (left < right ? -1 : 1);
+  });
+  var top = [];
+  for (var i = 0; i < values.length && i < 2; i += 1) {
+    top.push(previewChartLabel(values[i]) + " (" + counts[values[i]] + ")");
+  }
+  return values.length + " unique \u00b7 top " + top.join(", ");
+}
+
+function previewDateRange(texts) {
+  var min = "";
+  var max = "";
+  for (var i = 0; i < texts.length; i += 1) {
+    if (!PREVIEW_DATE_RE.test(texts[i])) {
+      continue;
+    }
+    if (!min || texts[i] < min) {
+      min = texts[i];
+    }
+    if (!max || texts[i] > max) {
+      max = texts[i];
+    }
+  }
+  return min ? previewChartLabel(min) + " \u2192 " + previewChartLabel(max) : "no date";
+}
+
+
+/* --------------------------------------------------- coordinate detection */
+/** Latitude/longitude column pair, or ``null`` when the payload has none.
+
+    Both columns must be numeric and hold at least one plausible pair, so the
+    Map tab never appears on a table that cannot be plotted. */
+function previewCoordinateColumns(columns, numeric, rows) {
+  var lat = -1;
+  var lon = -1;
+  for (var c = 0; c < columns.length; c += 1) {
+    if (numeric.indexOf(c) === -1) {
+      continue;
+    }
+    var name = String(columns[c] === null || columns[c] === undefined ? "" : columns[c]).trim();
+    if (lat < 0 && PREVIEW_LAT_RE.test(name)) {
+      lat = c;
+    } else if (lon < 0 && PREVIEW_LON_RE.test(name)) {
+      lon = c;
+    }
+  }
+  if (lat < 0 || lon < 0) {
+    return null;
+  }
+  for (var r = 0; r < rows.length; r += 1) {
+    if (previewCoordinatePair(rows[r], lat, lon)) {
+      return { lat: lat, lon: lon };
+    }
+  }
+  return null;
+}
+
+/** ``[lon, lat]`` of one row, or ``null`` when the cell pair is not usable. */
+function previewCoordinatePair(row, lat, lon) {
+  var latitude = previewNumber(row[lat]);
+  var longitude = previewNumber(row[lon]);
+  if (latitude === null || longitude === null) {
+    return null;
+  }
+  if (Math.abs(latitude) > 90 || Math.abs(longitude) > 180) {
+    return null;
+  }
+  return [longitude, latitude];
+}
+
+/** GeoJSON built from the previewed rows: one Point per valid coordinate pair,
+    with every other column attached as a popup property. */
+function previewTableGeojson(payload) {
+  var columns = asArray(payload && payload.columns);
+  var rows = asArray(payload && payload.rows);
+  var coords = previewCoordinateColumns(columns, previewNumericColumns(columns, rows), rows);
+  var features = [];
+  if (!coords) {
+    return { type: "FeatureCollection", features: features };
+  }
+  for (var r = 0; r < rows.length; r += 1) {
+    var pair = previewCoordinatePair(rows[r], coords.lat, coords.lon);
+    if (!pair) {
+      continue;
+    }
+    var properties = {};
+    for (var c = 0; c < columns.length; c += 1) {
+      properties[columns[c]] = rows[r][c] === undefined ? null : rows[r][c];
+    }
+    features.push({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: pair },
+      properties: properties
+    });
+  }
+  return { type: "FeatureCollection", features: features };
+}
+
+/** Map tab shell: reuses the lazy Leaflet loader of the GeoJSON viewer. */
+function renderPreviewTabularMapShell(columns, rows) {
+  var numeric = previewNumericColumns(columns, rows);
+  var coords = previewCoordinateColumns(columns, numeric, rows);
+  var collection = previewTableGeojson({ columns: columns, rows: rows });
+  var lonName = coords ? columns[coords.lon] : "longitude";
+  var latName = coords ? columns[coords.lat] : "latitude";
+  return '<div class="preview-map" id="preview-map"></div>' +
+    '<p class="preview-status" id="preview-map-status">Plotting ' +
+    collection.features.length + " point(s) from " + escapeHtml(String(lonName)) + " / " +
+    escapeHtml(String(latName)) + "\u2026</p>";
 }
 
 
@@ -559,9 +891,82 @@ function previewChartAxes(columns, numeric) {
   return { x: x, y: y };
 }
 
-/** Y-axis chooser (numeric columns only) and X-axis chooser (any column). */
-function renderPreviewChartAxes(columns, numeric) {
+/** True when the values strictly increase or strictly decrease in row order.
+    Duplicates mean the series is not a function of X, so it is not monotonic. */
+function previewStrictlyMonotonic(values) {
+  var up = values.length > 1;
+  var down = up;
+  for (var i = 1; i < values.length; i += 1) {
+    if (!(values[i] > values[i - 1])) {
+      up = false;
+    }
+    if (!(values[i] < values[i - 1])) {
+      down = false;
+    }
+  }
+  return up || down;
+}
+
+/** Line only for a row-ordered or strictly monotonic X, otherwise scatter: a
+    non-monotonic X never draws a meaningless zig-zag by default. */
+function previewResolvedChartType(xMode, xValues) {
+  if (previewState.chartType === "line" || previewState.chartType === "scatter") {
+    return previewState.chartType;
+  }
+  if (xMode !== "value") {
+    return "line";
+  }
+  return previewStrictlyMonotonic(xValues) ? "line" : "scatter";
+}
+
+/** Single source of truth shared by the chart controls and the SVG itself. */
+function previewChartModel(columns, rows) {
+  var numeric = previewNumericColumns(columns, rows);
   var axes = previewChartAxes(columns, numeric);
+  var xNumeric = axes.x >= 0 && numeric.indexOf(axes.x) !== -1;
+  var series = [];
+  for (var r = 0; r < rows.length && series.length < PREVIEW_CHART_MAX_POINTS; r += 1) {
+    var source = axes.x >= 0 ? rows[r][axes.x] : "Row " + (r + 1);
+    series.push({
+      x: xNumeric ? previewNumber(rows[r][axes.x]) : null,
+      label: String(source === null || source === undefined ? "" : source),
+      y: previewNumber(rows[r][axes.y])
+    });
+  }
+  var xValues = [];
+  for (var i = 0; i < series.length; i += 1) {
+    if (series[i].x !== null) {
+      xValues.push(series[i].x);
+    }
+  }
+  var xMode = "index";
+  var xMin = 0;
+  var xMax = Math.max(series.length - 1, 0);
+  if (xNumeric && xValues.length >= 2) {
+    var lowest = Math.min.apply(null, xValues);
+    var highest = Math.max.apply(null, xValues);
+    if (lowest !== highest) {
+      xMode = "value";
+      xMin = lowest;
+      xMax = highest;
+    }
+  }
+  return {
+    numeric: numeric,
+    axes: axes,
+    series: series,
+    xMode: xMode,
+    xMin: xMin,
+    xMax: xMax,
+    type: previewResolvedChartType(xMode, xValues),
+    logY: !!previewState.logY
+  };
+}
+
+/** Axis choosers, chart type and log scale: everything the SVG depends on. */
+function renderPreviewChartControls(columns, rows) {
+  var model = previewChartModel(columns, rows);
+  var axes = model.axes;
   var html = '<span class="preview-axis"><label for="preview-chart-x">X</label>' +
     '<select id="preview-chart-x" data-chart-axis="x">' +
       '<option value="-1"' + (axes.x < 0 ? " selected" : "") + ">Row #</option>";
@@ -572,16 +977,38 @@ function renderPreviewChartAxes(columns, numeric) {
   html += '</select></span><span class="preview-axis">' +
     '<label for="preview-chart-y">Y</label>' +
     '<select id="preview-chart-y" data-chart-axis="y">';
-  for (var n = 0; n < numeric.length; n += 1) {
-    html += '<option value="' + numeric[n] + '"' +
-      (numeric[n] === axes.y ? " selected" : "") + ">" +
-      escapeHtml(columns[numeric[n]]) + "</option>";
+  for (var n = 0; n < model.numeric.length; n += 1) {
+    html += '<option value="' + model.numeric[n] + '"' +
+      (model.numeric[n] === axes.y ? " selected" : "") + ">" +
+      escapeHtml(columns[model.numeric[n]]) + "</option>";
   }
-  return html + "</select></span>";
+  html += "</select></span>" +
+    '<span class="preview-axis"><label for="preview-chart-type">Type</label>' +
+    '<select id="preview-chart-type" data-chart-type="type">' +
+      '<option value="line"' + (model.type === "line" ? " selected" : "") + ">Line</option>" +
+      '<option value="scatter"' + (model.type === "scatter" ? " selected" : "") +
+        ">Scatter</option>" +
+    "</select></span>" +
+    '<label class="preview-check"><input type="checkbox" data-chart-log="log"' +
+      (model.logY ? " checked" : "") + ">Log Y</label>";
+  return html;
 }
 
+/** Chart and profile number: three decimals, scientific notation outside the
+    comfortable range so 8.3321e-09 never collapses to "0". */
 function previewChartNumber(value) {
-  return String(Math.round(value * 100) / 100);
+  var number = Number(value);
+  if (!isFinite(number)) {
+    return String(value);
+  }
+  if (number === 0) {
+    return "0";
+  }
+  var magnitude = Math.abs(number);
+  if (magnitude >= 10000 || magnitude < 0.001) {
+    return number.toExponential(2);
+  }
+  return String(Math.round(number * 1000) / 1000);
 }
 
 function previewChartLabel(text) {
@@ -589,82 +1016,164 @@ function previewChartLabel(text) {
   return value.length > 18 ? value.slice(0, 17) + "\u2026" : value;
 }
 
-/** Zero-dependency inline SVG line chart over the first 100 previewed rows. */
+/** Zero-dependency inline SVG plot over the first 100 previewed rows.
+
+    Numeric X values are mapped by their real value, a non-monotonic series
+    defaults to a scatter plot, and a line is broken wherever a value is missing
+    (or dropped by the log scale) instead of bridging over the hole. */
 function renderPreviewChart(columns, rows) {
-  var numeric = previewNumericColumns(columns, rows);
-  var axes = previewChartAxes(columns, numeric);
-  var points = [];
-  for (var r = 0; r < rows.length && points.length < PREVIEW_CHART_MAX_POINTS; r += 1) {
-    var value = previewNumber(rows[r][axes.y]);
-    if (value === null) {
+  var model = previewChartModel(columns, rows);
+  var slots = [];
+  var omitted = 0;
+  for (var s = 0; s < model.series.length; s += 1) {
+    var item = model.series[s];
+    var usable = item.y !== null && (model.xMode === "index" || item.x !== null);
+    if (usable && model.logY && !(item.y > 0)) {
+      omitted += 1;
+      usable = false;
+    }
+    slots.push(usable ? item : null);
+  }
+  var drawn = 0;
+  var values = [];
+  for (var i = 0; i < slots.length; i += 1) {
+    if (!slots[i]) {
       continue;
     }
-    var raw = axes.x >= 0 ? rows[r][axes.x] : "Row " + (r + 1);
-    points.push({
-      label: String(raw === null || raw === undefined ? "" : raw),
-      value: value
-    });
+    drawn += 1;
+    values.push(model.logY ? Math.log(slots[i].y) / Math.LN10 : slots[i].y);
   }
-  if (points.length < 2) {
+  if (drawn < 2) {
     return '<div class="preview-notice">Not enough numeric values to draw a chart.</div>';
   }
 
-  var min = points[0].value;
-  var max = points[0].value;
-  for (var i = 1; i < points.length; i += 1) {
-    min = Math.min(min, points[i].value);
-    max = Math.max(max, points[i].value);
-  }
-  var width = 720;
-  var height = 300;
-  var left = 64;
-  var right = 18;
-  var top = 18;
-  var bottom = 34;
+  var width = 760;
+  var height = 340;
+  var left = 78;
+  var right = 20;
+  var top = 30;
+  var bottom = 54;
   var innerWidth = width - left - right;
   var innerHeight = height - top - bottom;
-  var span = max - min || 1;
-  var step = innerWidth / (points.length - 1);
+  var yMin = Math.min.apply(null, values);
+  var yMax = Math.max.apply(null, values);
+  var ySpan = yMax - yMin || 1;
+  var xSpan = model.xMax - model.xMin || 1;
+  var placed = [];
+  for (var p = 0; p < slots.length; p += 1) {
+    if (!slots[p]) {
+      placed.push(null);
+      continue;
+    }
+    var px = model.xMode === "value"
+      ? left + ((slots[p].x - model.xMin) / xSpan) * innerWidth
+      : left + (p / Math.max(slots.length - 1, 1)) * innerWidth;
+    var plotted = model.logY ? Math.log(slots[p].y) / Math.LN10 : slots[p].y;
+    placed.push({
+      x: px,
+      y: top + innerHeight - ((plotted - yMin) / ySpan) * innerHeight,
+      label: slots[p].label,
+      value: slots[p].y
+    });
+  }
 
-  var polyline = "";
   var dots = "";
-  for (var p = 0; p < points.length; p += 1) {
-    var px = left + step * p;
-    var py = top + innerHeight - ((points[p].value - min) / span) * innerHeight;
-    polyline += (p ? " " : "") + px.toFixed(1) + "," + py.toFixed(1);
-    dots += '<circle class="preview-chart-dot" cx="' + px.toFixed(1) +
-      '" cy="' + py.toFixed(1) + '" r="3.4"><title>' +
-      escapeHtml(points[p].label) + ": " +
-      escapeHtml(previewChartNumber(points[p].value)) + "</title></circle>";
+  var lines = "";
+  var run = [];
+  var segments = [];
+  for (var d = 0; d < placed.length; d += 1) {
+    if (!placed[d]) {
+      if (run.length) {
+        segments.push(run);
+        run = [];
+      }
+      continue;
+    }
+    run.push(placed[d]);
+    dots += '<circle class="preview-chart-dot" cx="' + placed[d].x.toFixed(1) +
+      '" cy="' + placed[d].y.toFixed(1) + '" r="3.2"><title>' +
+      escapeHtml(previewChartLabel(placed[d].label)) + ": " +
+      escapeHtml(previewChartNumber(placed[d].value)) + "</title></circle>";
+  }
+  if (run.length) {
+    segments.push(run);
+  }
+  if (model.type === "line") {
+    for (var g = 0; g < segments.length; g += 1) {
+      if (segments[g].length < 2) {
+        continue;
+      }
+      var line = "";
+      for (var q = 0; q < segments[g].length; q += 1) {
+        line += (q ? " " : "") + segments[g][q].x.toFixed(1) + "," +
+          segments[g][q].y.toFixed(1);
+      }
+      lines += '<polyline class="preview-chart-line" points="' + line + '"></polyline>';
+    }
   }
 
   var grid = "";
-  for (var g = 0; g <= 2; g += 1) {
-    var gy = top + (innerHeight / 2) * g;
+  for (var t = 0; t <= 2; t += 1) {
+    var ratio = t / 2;
+    var gy = top + innerHeight * ratio;
+    var tick = model.logY
+      ? Math.pow(10, yMax - ySpan * ratio)
+      : yMax - ySpan * ratio;
     grid += '<line class="preview-chart-grid" x1="' + left + '" y1="' + gy.toFixed(1) +
       '" x2="' + (width - right) + '" y2="' + gy.toFixed(1) + '"></line>' +
       '<text class="preview-chart-label" x="' + (left - 8) + '" y="' +
       (gy + 4).toFixed(1) + '" text-anchor="end">' +
-      escapeHtml(previewChartNumber(max - (span / 2) * g)) + "</text>";
+      escapeHtml(previewChartNumber(tick)) + "</text>";
   }
 
-  var xLabels = '<text class="preview-chart-label" x="' + left + '" y="' +
-      (height - 12) + '">' + escapeHtml(previewChartLabel(points[0].label)) + "</text>" +
-    '<text class="preview-chart-label" x="' + (width - right) + '" y="' + (height - 12) +
-      '" text-anchor="end">' +
-      escapeHtml(previewChartLabel(points[points.length - 1].label)) + "</text>";
+  var xTicks = [];
+  if (model.xMode === "value") {
+    xTicks = [
+      previewChartNumber(model.xMin),
+      previewChartNumber(model.xMin + xSpan / 2),
+      previewChartNumber(model.xMax)
+    ];
+  } else {
+    var lastSlot = Math.max(slots.length - 1, 0);
+    var picked = [0, Math.floor(lastSlot / 2), lastSlot];
+    for (var k = 0; k < picked.length; k += 1) {
+      xTicks.push(previewChartLabel(slots[picked[k]] ? slots[picked[k]].label : ""));
+    }
+  }
+  var anchors = ["start", "middle", "end"];
+  var xLabels = "";
+  for (var m = 0; m < xTicks.length; m += 1) {
+    xLabels += '<text class="preview-chart-label" x="' +
+      (left + innerWidth * (m / 2)).toFixed(1) + '" y="' +
+      (top + innerHeight + 18) + '" text-anchor="' + anchors[m] + '">' +
+      escapeHtml(xTicks[m]) + "</text>";
+  }
 
-  var yName = String(columns[axes.y] || "");
-  var xName = axes.x >= 0 ? String(columns[axes.x] || "") : "row index";
+  var yName = String(columns[model.axes.y] || "");
+  var xName = model.axes.x >= 0 ? String(columns[model.axes.x] || "") : "row index";
+  var yTitle = "Y: " + yName + (model.logY ? " (log10)" : "");
+  var xTitle = "X: " + xName + (model.xMode === "value" ? "" : " (row order)");
+  var notes = [drawn + " point(s)", model.type === "line" ? "line" : "scatter"];
+  if (model.type === "line" && segments.length > 1) {
+    notes.push((segments.length - 1) + " gap(s) left unbridged");
+  }
+  if (omitted) {
+    notes.push(omitted + " value(s) omitted by Log Y");
+  }
+  if (model.series.length < rows.length) {
+    notes.push("first " + model.series.length + " row(s)");
+  }
+  var titles = '<text class="preview-chart-title" x="' + left + '" y="' + (top - 12) + '">' +
+      escapeHtml(yTitle) + "</text>" +
+    '<text class="preview-chart-title" x="' + (left + innerWidth) + '" y="' +
+      (height - 8) + '" text-anchor="end">' + escapeHtml(xTitle) + "</text>";
+
   return '<div class="preview-chart">' +
     '<svg class="preview-chart-svg" viewBox="0 0 ' + width + " " + height +
-      '" role="img" aria-label="' + escapeHtml(yName + " against " + xName) + '">' +
-      grid +
-      '<polyline class="preview-chart-line" points="' + polyline + '"></polyline>' +
-      dots + xLabels +
+      '" role="img" aria-label="' + escapeHtml(yTitle + " against " + xTitle) + '">' +
+      grid + lines + dots + xLabels + titles +
     "</svg>" +
-    '<p class="preview-status">' + points.length + " point(s) \u00b7 Y: " +
-      escapeHtml(yName) + " \u00b7 X: " + escapeHtml(xName) + "</p>" +
+    '<p class="preview-status">' + escapeHtml(notes.join(" \u00b7 ")) + "</p>" +
   "</div>";
 }
 
@@ -711,8 +1220,12 @@ function renderPreviewZip(payload) {
     var entry = entries[i] || {};
     var name = String(entry.name || "");
     var clickable = isPreviewableInner(name);
-    rows += "<tr" + (clickable
-      ? ' class="preview-zip-row" data-zip-inner="' + escapeHtml(name) + '"' : "") + ">" +
+    rows += '<tr data-zip-row data-zip-previewable="' + (clickable ? "1" : "0") +
+      '" data-zip-search="' +
+      escapeHtml((name + " " + String(entry.ext || "")).toLowerCase()) + '"' +
+      (clickable
+        ? ' class="preview-zip-row" data-zip-inner="' + escapeHtml(name) + '"'
+        : "") + ">" +
       '<td class="preview-row-num">' + (i + 1) + "</td>" +
       '<td title="' + escapeHtml(name) + '">' + escapeHtml(name) + "</td>" +
       "<td>" + (entry.ext
@@ -726,12 +1239,23 @@ function renderPreviewZip(payload) {
       "</tr>";
   }
   var banner = "Archive inspected remotely: only the ZIP central directory was read, " +
-    "never the whole archive. Click Preview on a CSV, JSON, text, code, image or PDF " +
-    "entry to read just that file.";
+    "never the whole archive. Click Preview on a CSV, XLSX, notebook, JSON, text, " +
+    "code, image or PDF entry to read just that file.";
+  var composition = previewZipSummary(entries);
+  if (composition) {
+    banner += " Composition: " + composition + ".";
+  }
   if (total > entries.length) {
     banner += " Showing the first " + entries.length + " of " + total + " entries.";
   }
-  return '<div class="preview-banner">' + escapeHtml(banner) + "</div>" +
+  var tools = '<div class="preview-tools">' +
+    '<input type="search" id="preview-zip-filter" class="preview-filter-input" ' +
+      'placeholder="Filter by path or extension\u2026" aria-label="Filter archive entries">' +
+    '<label class="preview-check"><input type="checkbox" id="preview-zip-previewable">' +
+      "Previewable only</label>" +
+    '<span class="preview-filter-count" id="preview-zip-count"></span>' +
+  "</div>";
+  return '<div class="preview-banner">' + escapeHtml(banner) + "</div>" + tools +
     '<div class="preview-table-wrap"><table class="preview-table preview-zip-table">' +
       '<thead><tr><th class="preview-row-num">#</th><th>File path</th>' +
       "<th>Extension</th><th>Uncompressed size</th><th>Preview</th></tr></thead><tbody>" +
@@ -739,9 +1263,66 @@ function renderPreviewZip(payload) {
     "</tbody></table></div>";
 }
 
+/** Extension breakdown of a listing, most frequent first ("180 .csv \u00b7 12 .png"). */
+function previewZipSummary(entries) {
+  var counts = Object.create(null);
+  for (var i = 0; i < entries.length; i += 1) {
+    var ext = String((entries[i] && entries[i].ext) || "").trim() || "(no extension)";
+    counts[ext] = (counts[ext] || 0) + 1;
+  }
+  var keys = Object.keys(counts);
+  keys.sort(function (left, right) {
+    return counts[right] - counts[left] || (left < right ? -1 : 1);
+  });
+  var parts = [];
+  for (var k = 0; k < keys.length && k < 5; k += 1) {
+    parts.push(counts[keys[k]] + " " + keys[k]);
+  }
+  if (keys.length > 5) {
+    parts.push("+" + (keys.length - 5) + " more");
+  }
+  return parts.join(" \u00b7 ");
+}
+
+/** Path/extension search plus the "previewable only" facet of an archive. */
+function bindPreviewZipFilter() {
+  var input = document.getElementById("preview-zip-filter");
+  var onlyPreviewable = document.getElementById("preview-zip-previewable");
+  var count = document.getElementById("preview-zip-count");
+  var rows = previewEls.body.querySelectorAll("[data-zip-row]");
+  if (!rows.length) {
+    return;
+  }
+  var apply = function () {
+    var query = input ? input.value.trim().toLowerCase() : "";
+    var facet = !!(onlyPreviewable && onlyPreviewable.checked);
+    var shown = 0;
+    for (var i = 0; i < rows.length; i += 1) {
+      var match = (!query ||
+        (rows[i].getAttribute("data-zip-search") || "").indexOf(query) !== -1) &&
+        (!facet || rows[i].getAttribute("data-zip-previewable") === "1");
+      rows[i].hidden = !match;
+      if (match) {
+        shown += 1;
+      }
+    }
+    if (count) {
+      count.textContent = shown + " / " + rows.length + " entries";
+    }
+  };
+  if (input) {
+    input.addEventListener("input", apply);
+  }
+  if (onlyPreviewable) {
+    onlyPreviewable.addEventListener("change", apply);
+  }
+  apply();
+}
+
 
 /* ------------------------------------------------------ JSON / text / MD */
-/** JSON / text: escaped monospace viewer; `.md` renders formatted by default. */
+/** JSON / text: escaped monospace viewer. Markdown files and Jupyter notebooks
+    (`format: "markdown"` from the backend) get the Rendered | Raw toggle. */
 function renderPreviewCode(payload, entry) {
   var content = String(payload.content === null || payload.content === undefined
     ? ""
@@ -751,7 +1332,9 @@ function renderPreviewCode(payload, entry) {
     ? '<div class="preview-banner">Preview limited to the first 256 KB of the file.</div>'
     : "";
 
-  if (!/\.md$/i.test(name)) {
+  var markdown = /\.md$/i.test(name) ||
+    String(payload.format || "").toLowerCase() === "markdown";
+  if (!markdown) {
     return banner + '<pre class="preview-code">' + escapeHtml(content) + "</pre>";
   }
 
@@ -791,7 +1374,9 @@ function renderMarkdown(text) {
     .replace(/\r\n?/g, "\n");
 
   var fences = [];
-  source = source.replace(/```([\s\S]*?)```/g, function (match, code) {
+  /* A fence may name a language on its opening line ("```python"): the token is
+     metadata, so only the code itself is kept for the <pre> block. */
+  source = source.replace(/```([^\n`]*)\n([\s\S]*?)```/g, function (match, info, code) {
     fences.push('<pre class="preview-md-code">' +
       code.replace(/^\n+|\n+$/g, "") + "</pre>");
     return "\u0000" + (fences.length - 1) + "\u0000";
