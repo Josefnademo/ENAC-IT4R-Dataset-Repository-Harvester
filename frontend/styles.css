@@ -1833,6 +1833,36 @@ body.preview-open {
   overflow-wrap: anywhere;
 }
 
+/* Pipe tables of a rendered Markdown file: shaded header row, hairline borders
+   and cells that stay readable inside the scrollable .preview-markdown box. */
+.preview-md-table {
+  margin: 0 0 0.7rem;
+  border-collapse: collapse;
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+
+.preview-md-table th,
+.preview-md-table td {
+  padding: 0.32rem 0.55rem;
+  text-align: left;
+  vertical-align: top;
+  border: 1px solid var(--border);
+}
+
+.preview-md-table th {
+  font-weight: 700;
+  background: var(--gray-soft);
+}
+
+.preview-md-table tbody tr:nth-child(even) {
+  background: rgba(15, 23, 42, 0.03);
+}
+
+.preview-md-table code {
+  font-size: 0.9em;
+}
+
 
 @media (max-width: 720px) {
   .preview-modal {

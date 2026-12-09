@@ -677,7 +677,7 @@ reload finds the inventory in SQLite.
 | `.xlsx` | Up to 4 194 304 bytes (`MAX_INNER_XLSX_BYTES`), parsed with `zipfile` + `xml.etree` only: first worksheet in workbook order, `xl/sharedStrings.xml`, inline strings, numbers and booleans, sparse cells re-aligned from their `A1` reference, ragged rows padded to the widest one | `{"kind": "table", "truncated", "headerless", "columns", "rows", "row_count_shown", "sheet_name"}`; an unreadable container answers `{"kind": "unsupported", "reason": "Cannot read the spreadsheet container"}` |
 | `.ipynb` | Up to 1 048 576 bytes; Markdown cells verbatim, code cells as fenced blocks labelled with the notebook kernel language, empty cells skipped | `{"kind": "text", "format": "markdown", "truncated", "content"}` |
 | `.geojson`, `.json` | Up to 1 048 576 bytes; JSON parsed; GeoJSON detected via `type` in `FeatureCollection`, `Feature`, `GeometryCollection`, `Point`, `MultiPoint`, `LineString`, `MultiLineString`, `Polygon`, `MultiPolygon` | `{"kind": "geojson", "geojson"}` or `{"kind": "json", "content"}` (pretty-printed); unparsable/truncated JSON degrades to `text` |
-| `.pdf` | A direct URL is never proxied: the validated link is returned and the overlay embeds it in an `<iframe>`. A PDF inside a ZIP cannot be hot-linked, so it is extracted under the member budgets (capped at 8 MB by `MAX_INNER_PDF_BYTES`) and inlined | `{"kind": "pdf", "pdf_url"}` directly, or `{"kind": "pdf", "pdf_base64", "from_zip": true, "inner_path"}` from a ZIP |
+| `.pdf` | A direct URL is fetched, never hot-linked: Zenodo answers `/content` with `Content-Disposition: attachment`, so an `<iframe>` would download the file instead of rendering it. `_preview_pdf()` reads up to 8 388 608 bytes (`MAX_INNER_PDF_BYTES`) through `_fetch_bytes()` and inlines the bytes; a PDF inside a ZIP is extracted under the same cap | `{"kind": "pdf", "content_base64", "byte_size"}` directly, or `{"kind": "pdf", "pdf_base64", "from_zip": true, "inner_path"}` from a ZIP; anything over the cap answers `{"kind": "unsupported", "reason": "PDF exceeds the 8 MB inline preview limit — download original to view"}` |
 | Source code and configuration: `.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.vue`, `.c`, `.cpp`, `.h`, `.hpp`, `.rs`, `.go`, `.java`, `.r`, `.jl`, `.m`, `.sql`, `.sh`, `.bash`, `.zsh`, `.toml`, `.ini`, `.cfg`, `.conf`, `.xml`, `.rst`, `.tex`, `.bib`, `.gitignore`, `.env.example`, plus the exact basenames `Makefile`, `Dockerfile`, `LICENSE` and `README` | Same 256 KB text reader as `.txt` and same `TEXT_BYTE_LIMIT`; exact basenames are matched first, so `README.md` still resolves through its extension | `{"kind": "text", "truncated", "content"}` |
 | `.txt`, `.md`, `.yml`, `.yaml` | Up to 262 144 bytes, UTF-8/latin-1 | `{"kind": "text", "truncated", "content"}` |
 | `.zip` | Central directory through HTTP Range requests, at most 200 listed entries | `{"kind": "zip", "entry_count", "entries": [{name, size, size_human, ext}]}` |
@@ -685,6 +685,16 @@ reload finds the inventory in SQLite.
 | `.png`, `.jpg`, `.jpeg`, `.webp`, `.svg` | No proxy at all: the validated URL is returned for hot-linking | `{"kind": "image", "image_url"}` |
 | anything else (`.nc`, `.zarr`, `.gpkg`, `.parquet`, `.h5`, …) | no fetch | `{"kind": "unsupported", "reason": "Binary scientific format — download record to inspect in Python/QGIS"}` |
 | archives that are not ZIP (`.tar.gz`, `.tgz`, `.tar`, `.rar`, `.7z`, `.bz2`, `.xz`) | no fetch: only ZIP exposes a readable central directory over ranges | `{"kind": "unsupported", "reason": "Archive format — download to inspect locally"}` — the same wording is used for such a file stored **inside** a ZIP |
+
+Every payload the byte budget actually cut carries `"byte_limit": <bytes>`, added by
+`_build_preview_payload()`: the viewer banner therefore reports the budget that really
+applies (256 KB for text and tables, 1 MB for JSON/GeoJSON) instead of a hardcoded
+size, and a complete payload carries no `byte_limit` at all. A truncated `.geojson`
+never parses as JSON, so its text fallback also carries `"geojson_truncated": true`
+and the viewer states that the 1 MB map limit — not the file — is what hides the
+geometry. One preview request has a 30 s read budget (`PREVIEW_TIMEOUT`): a stalled
+Zenodo file server that would eventually answer `504 Gateway Time-out` fails fast with
+a clean UI message instead of freezing the modal for two minutes.
 
 `_fetch_bytes()` asks for `limit + 1` bytes through a `Range` header and stops as
 soon as the buffer exceeds the budget, so truncation is detected without reading the
@@ -700,7 +710,9 @@ CSV, TSV and XLSX all converge on `_table_payload()`, so the frontend only ever 
 one tabular contract: `_collect_grid()` strips blank rows and checks the 100-row cap
 *before* appending (a file with exactly 100 data rows is reported complete, only a real
 101st row sets `truncated`), `_is_numeric_row()` decides between a header and a
-headerless instrument dump, and `sheet_name` is added when the container has one.
+headerless instrument dump, `_header_columns()` names every column of the header row (a
+blank or whitespace-only cell becomes `Col N`, so Profile rows and Chart axis dropdowns
+never show an empty label), and `sheet_name` is added when the container has one.
 `_unsupported_reason()` keeps the notice honest: a `.tar.gz` is an archive the browser
 cannot open, not a "binary scientific format".
 
@@ -801,22 +813,30 @@ file never inherits the previous one's chart axes.
   `/api/preview?url=…&name=…&inner=…`, and `renderPreviewPayload()` prepends the sticky
   breadcrumb from `renderPreviewInnerBar()` (`data-preview-back`). Going back reloads
   the archive listing straight from the session cache.
-* **json / text** — `<pre class="preview-code">` with `escapeHtml()`, plus the
-  truncation banner where applicable. A `.md` file (direct or inside a ZIP) **and a
-  Jupyter notebook** (whose payload carries `format: "markdown"`) is rendered by
+* **json / text** — `<pre class="preview-code">` with `escapeHtml()`, plus
+  `renderPreviewTruncationBanner()`, which formats `payload.byte_limit` through
+  `formatBytes()` ("256 KB", "1 MB") and explains a `geojson_truncated` fallback. A
+  `.md` file (direct or inside a ZIP) **and a Jupyter notebook** (whose payload carries
+  `format: "markdown"`) is rendered by
   `renderMarkdown()`: the document is escaped **first**, fenced blocks are parked as
   placeholders (their language token is metadata, not content), then headings `#`–`###`,
-  bold, inline code, bullet lists and `https://` links are added, so no upstream byte
-  can inject markup. A **Rendered | Raw** toggle re-renders from the cached payload
-  without a new request.
+  bold, inline code, bullet lists, `| a | b |` pipe tables (`<table class="preview-md-table">`
+  whose cells are built from the escaped tokens) and `[label](url)` links are added, so
+  no upstream byte can inject markup: an `http(s)` target is validated by `safeUrl()` and
+  opened in a new tab, a relative `#anchor` degrades to inline code (the dashboard is one
+  page, so the link would navigate nowhere) and any other scheme keeps only its label. A
+  **Rendered | Raw** toggle re-renders from the cached payload without a new request.
 * **image** — a centered, responsive `<img>` (max-height 58 vh); `previewImageUrl()`
   accepts both allow-listed `https://` URLs and the `data:image/…;base64,` payloads
   produced for ZIP members.
-* **pdf** — a direct PDF is embedded in `<iframe class="preview-pdf">`, letting the
-  native viewer stream and paginate it; a PDF extracted from a ZIP is decoded by
-  `previewBase64Bytes()` into a Blob object URL first. `releasePreviewPdf()` revokes that
-  URL when another file is loaded and in `closePreview()`, so repeated previews cannot
-  leak Blob references.
+* **pdf** — every PDF payload carries base64 bytes (`content_base64` for a direct file,
+  `pdf_base64` for a ZIP member), so `renderPreviewPdf()` always wraps them with
+  `base64ToBlob(encoded, "application/pdf")` and mounts that Blob URL in
+  `<iframe class="preview-pdf">`: hot-linking a Zenodo `/content` URL would download the
+  file, since it is served with `Content-Disposition: attachment`. The status line also
+  reports the decoded `byte_size`. `releasePreviewPdf()` revokes the URL when another
+  file is loaded and in `closePreview()`, so repeated previews cannot leak Blob
+  references.
 * **unsupported** — reason, file metadata and a direct download button.
 
 `openPreview(item)` drives the selector: `previewEntries(item)` collects the cached

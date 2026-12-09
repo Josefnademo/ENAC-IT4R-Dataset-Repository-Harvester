@@ -1321,6 +1321,44 @@ function bindPreviewZipFilter() {
 
 
 /* ------------------------------------------------------ JSON / text / MD */
+/** Byte budget as rendered in a banner: 262144 -> "256 KB", 1048576 -> "1 MB". */
+function formatBytes(value) {
+  var bytes = Number(value);
+  if (!isFinite(bytes) || bytes <= 0) {
+    return "";
+  }
+  var units = ["B", "KB", "MB", "GB"];
+  var index = 0;
+  while (bytes >= 1024 && index < units.length - 1) {
+    bytes /= 1024;
+    index += 1;
+  }
+  var rounded = index === 0 ? Math.round(bytes) : Math.round(bytes * 10) / 10;
+  return rounded + " " + units[index];
+}
+
+/** Truncation banner of a text payload, driven by the backend ``byte_limit``.
+
+    The budget is never hardcoded here: a text file stops at 256 KB while a
+    GeoJSON document stops at 1 MB, and a truncated ``.geojson`` says so
+    explicitly because the geometry - not the file - is what got cut. */
+function renderPreviewTruncationBanner(payload) {
+  if (!payload || !payload.truncated) {
+    return "";
+  }
+  var message;
+  if (payload.geojson_truncated) {
+    message = "GeoJSON exceeds the 1 MB map preview limit \u2014 showing raw " +
+      "truncated text. Download the original file to inspect the full map.";
+  } else {
+    var limit = formatBytes(payload.byte_limit);
+    message = limit
+      ? "Preview limited to the first " + limit + " of the file."
+      : "Preview limited to the first part of the file.";
+  }
+  return '<div class="preview-banner">' + escapeHtml(message) + "</div>";
+}
+
 /** JSON / text: escaped monospace viewer. Markdown files and Jupyter notebooks
     (`format: "markdown"` from the backend) get the Rendered | Raw toggle. */
 function renderPreviewCode(payload, entry) {
@@ -1328,9 +1366,7 @@ function renderPreviewCode(payload, entry) {
     ? ""
     : payload.content);
   var name = String(payload.inner_path || (entry && entry.key) || "");
-  var banner = payload.truncated
-    ? '<div class="preview-banner">Preview limited to the first 256 KB of the file.</div>'
-    : "";
+  var banner = renderPreviewTruncationBanner(payload);
 
   var markdown = /\.md$/i.test(name) ||
     String(payload.format || "").toLowerCase() === "markdown";
@@ -1351,24 +1387,100 @@ function renderPreviewCode(payload, entry) {
     : '<div class="preview-markdown">' + renderMarkdown(content) + "</div>");
 }
 
-/** Inline Markdown on already escaped text: code, bold and http(s) links. */
+/** Inline Markdown on already escaped text: code, bold, links and http(s) URLs. */
 function renderMarkdownInline(text) {
   return String(text)
     .replace(/`([^`]+)`/g, "<code>$1</code>")
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/(https?:\/\/[^\s<]+)/g, function (url) {
-      var trailing = "";
-      while (url.length && ".,;:!?)]".indexOf(url.charAt(url.length - 1)) !== -1) {
-        trailing = url.charAt(url.length - 1) + trailing; /* punctuation stays outside */
-        url = url.slice(0, -1);
-      }
-      return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' +
-        url + "</a>" + trailing;
+    .replace(PREVIEW_MD_LINK_RE, function (match, label, href, bare) {
+      return bare ? renderMarkdownBareUrl(bare) : renderMarkdownLink(label, href);
     });
 }
 
-/** Minimal Markdown (headings, bold, code, fences, lists, links), XSS-safe:
-    the whole document is escaped before any markup is added. */
+/* One `[label](url)` token or one bare URL. The document is already escaped, so
+   neither the label nor the target can carry markup of its own. */
+var PREVIEW_MD_LINK_RE = /\[([^\[\]]*)\]\(([^()\s]*)\)|(https?:\/\/[^\s<]+)/g;
+
+/** Bare `http(s)://` token: trailing punctuation stays outside the anchor. */
+function renderMarkdownBareUrl(url) {
+  var trailing = "";
+  while (url.length && ".,;:!?)]".indexOf(url.charAt(url.length - 1)) !== -1) {
+    trailing = url.charAt(url.length - 1) + trailing; /* punctuation stays outside */
+    url = url.slice(0, -1);
+  }
+  return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' +
+    url + "</a>" + trailing;
+}
+
+/** `[label](url)`: an http(s) target is validated through ``safeUrl()`` and opens
+    in a new tab, a relative `#anchor` becomes inline code (the dashboard is a
+    single page, so the link would navigate nowhere), and any other scheme keeps
+    its label as plain text instead of becoming a clickable payload. */
+function renderMarkdownLink(label, href) {
+  var text = String(label === null || label === undefined ? "" : label).trim();
+  var target = String(href === null || href === undefined ? "" : href).trim();
+  if (target.charAt(0) === "#") {
+    return "<code>" + (text || target) + "</code>";
+  }
+  var url = safeUrl(target);
+  if (!url) {
+    return text || target;
+  }
+  return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' +
+    (text || url) + "</a>";
+}
+
+/* A pipe-table rule row: `| --- | :---: |` (outer pipes are optional). */
+var PREVIEW_MD_TABLE_RULE_RE = /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/;
+
+/** Cells of one pipe-table row, without the optional outer pipes. */
+function previewMarkdownCells(line) {
+  var text = String(line).trim();
+  if (text.charAt(0) === "|") {
+    text = text.slice(1);
+  }
+  if (text.charAt(text.length - 1) === "|") {
+    text = text.slice(0, -1);
+  }
+  var cells = text.split("|");
+  for (var i = 0; i < cells.length; i += 1) {
+    cells[i] = cells[i].trim();
+  }
+  return cells;
+}
+
+/** True when line ``index`` opens a pipe table, i.e. the next line is its rule. */
+function previewMarkdownTableStart(lines, index) {
+  var line = String(lines[index] || "").trim();
+  if (!line || line.charAt(0) !== "|" || line.indexOf("|", 1) === -1) {
+    return false;
+  }
+  return index + 1 < lines.length &&
+    PREVIEW_MD_TABLE_RULE_RE.test(String(lines[index + 1] || "").trim());
+}
+
+/** One pipe table as a plain HTML table. Every cell is an already escaped token,
+    so a cell can only ever carry the inline markup renderMarkdownInline() adds. */
+function renderMarkdownTable(header, rows) {
+  var head = "";
+  for (var h = 0; h < header.length; h += 1) {
+    head += "<th>" + renderMarkdownInline(header[h]) + "</th>";
+  }
+  var body = "";
+  for (var r = 0; r < rows.length; r += 1) {
+    var line = "";
+    for (var c = 0; c < header.length; c += 1) {
+      var cell = rows[r][c] === undefined || rows[r][c] === null ? "" : rows[r][c];
+      line += "<td>" + renderMarkdownInline(cell) + "</td>";
+    }
+    body += "<tr>" + line + "</tr>";
+  }
+  return '<table class="preview-md-table"><thead><tr>' + head +
+    "</tr></thead><tbody>" + body + "</tbody></table>";
+}
+
+/** Minimal Markdown (headings, bold, code, fences, lists, links, pipe tables),
+    XSS-safe: the whole document is escaped before any markup is added. */
 function renderMarkdown(text) {
   var source = escapeHtml(String(text === null || text === undefined ? "" : text))
     .replace(/\r\n?/g, "\n");
@@ -1424,6 +1536,19 @@ function renderMarkdown(text) {
         "</h" + level + ">");
       continue;
     }
+    if (previewMarkdownTableStart(lines, i)) {
+      flushAll();
+      var header = previewMarkdownCells(lines[i]);
+      var tableRows = [];
+      var row = i + 2;
+      while (row < lines.length && String(lines[row]).trim().charAt(0) === "|") {
+        tableRows.push(previewMarkdownCells(lines[row]));
+        row += 1;
+      }
+      html.push(renderMarkdownTable(header, tableRows));
+      i = row - 1;
+      continue;
+    }
     var bullet = /^[-*+]\s+(.*)$/.exec(trimmed);
     if (bullet) {
       flushParagraph();
@@ -1439,7 +1564,7 @@ function renderMarkdown(text) {
 
 
 /* -------------------------------------------------------------- PDF viewer */
-/** Free the Blob URL of the ZIP-extracted PDF currently displayed. */
+/** Free the Blob URL of the PDF currently displayed. */
 function releasePreviewPdf() {
   if (previewObjectUrl) {
     window.URL.revokeObjectURL(previewObjectUrl);
@@ -1447,7 +1572,7 @@ function releasePreviewPdf() {
   }
 }
 
-/** Decode the base64 payload of a ZIP member into raw bytes. */
+/** Decode a base64 payload (direct file or ZIP member) into raw bytes. */
 function previewBase64Bytes(encoded) {
   var binary = window.atob(String(encoded));
   var bytes = new Uint8Array(binary.length);
@@ -1457,38 +1582,48 @@ function previewBase64Bytes(encoded) {
   return bytes;
 }
 
-/** PDF: a direct iframe for remote URLs, a Blob URL for ZIP members. */
+/** Base64 bytes as a Blob of ``mime``: the only inline PDF viewer that works
+    when the repository answers the file URL with
+    ``Content-Disposition: attachment`` (an <iframe src="https://..."> would
+    start a download instead of rendering the document). */
+function base64ToBlob(encoded, mime) {
+  return new Blob([previewBase64Bytes(encoded)], { type: mime || "" });
+}
+
+/** PDF: every payload carries base64 bytes - a direct file is fetched by the
+    backend under its 8 MB budget, a ZIP member is extracted in place - so both
+    render through one Blob URL that the native viewer can paginate. */
 function renderPreviewPdf(payload, entry) {
-  var source = "";
-  var note = "";
-  if (payload && payload.pdf_base64) {
-    try {
-      releasePreviewPdf();
-      var blob = new Blob(
-        [previewBase64Bytes(payload.pdf_base64)],
-        { type: "application/pdf" }
-      );
-      previewObjectUrl = window.URL.createObjectURL(blob);
-      source = previewObjectUrl;
-      note = "PDF decoded from the ZIP archive in memory; only that member was read.";
-    } catch (error) {
-      return renderPreviewUnsupported(
-        { reason: "The PDF inside the archive could not be decoded." },
-        entry
-      );
-    }
-  } else {
-    source = safeUrl(payload && payload.pdf_url);
-    note = "PDF served directly by the repository.";
-  }
-  if (!source) {
+  /* Direct files carry content_base64, ZIP members keep pdf_base64. */
+  var encoded = String(
+    (payload && (payload.content_base64 || payload.pdf_base64)) || ""
+  );
+  if (!encoded) {
     return renderPreviewUnsupported(
-      { reason: "The PDF URL could not be validated." },
+      { reason: "The PDF bytes could not be decoded." },
+      entry
+    );
+  }
+  try {
+    releasePreviewPdf();
+    previewObjectUrl = window.URL.createObjectURL(
+      base64ToBlob(encoded, "application/pdf")
+    );
+  } catch (error) {
+    return renderPreviewUnsupported(
+      { reason: "The PDF bytes could not be decoded." },
       entry
     );
   }
   var name = String(payload.inner_path || (entry && entry.key) || "PDF preview");
-  return '<iframe class="preview-pdf" src="' + escapeHtml(source) +
+  var size = formatBytes(payload.byte_size);
+  var note = payload.from_zip
+    ? "PDF decoded from the ZIP archive in memory; only that member was read."
+    : "PDF fetched in memory and rendered inline" +
+      (size ? " (" + size + ")" : "") +
+      " \u2014 the repository serves this file as a download, so the overlay " +
+      "inlines the bytes instead of hot-linking it.";
+  return '<iframe class="preview-pdf" src="' + escapeHtml(previewObjectUrl) +
     '" title="' + escapeHtml(name) + '"></iframe>' +
     '<p class="preview-status">' + escapeHtml(note) + "</p>";
 }

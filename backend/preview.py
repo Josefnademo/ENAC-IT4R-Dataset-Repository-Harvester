@@ -115,9 +115,12 @@ CHUNK_SIZE = 65536
 PROBE_TIMEOUT = 10
 #: A slow HEAD is skipped in favour of a one-byte Range probe.
 HEAD_TIMEOUT = 6
-#: Zenodo can take tens of seconds to start streaming a large object, so the
-#: read budget is generous even though the transferred volume is capped.
-PREVIEW_TIMEOUT = 120
+#: Read budget of one preview request. A preview only ever reads a few hundred
+#: kilobytes, so anything above this is an upstream hang: Zenodo's file server
+#: answers slow large objects with ``504 Gateway Time-out`` after a long stall,
+#: and waiting two minutes would freeze the modal. Failing after 30 s instead
+#: surfaces a clean UI message while the visitor can still download the file.
+PREVIEW_TIMEOUT = 30
 
 #: Transient failures of a pooled keep-alive socket: the CDN closes it while
 #: idle (connect/read error) or hands out a socket that is already dead.
@@ -414,20 +417,36 @@ def _is_numeric_row(cells: List[str]) -> bool:
     return seen
 
 
+def _header_columns(cells: List[Any]) -> List[str]:
+    """A usable name for every column of the header row.
+
+    Spreadsheets and instrument exports routinely leave trailing header cells
+    blank (``["Unit: Chemical shift (ppm)", "", ""]``), which would otherwise
+    render as empty Profile rows and nameless Chart axis options. A blank cell
+    therefore gets the same ``Col N`` placeholder a headerless dump already uses.
+    """
+    columns: List[str] = []
+    for index, cell in enumerate(cells):
+        name = str(cell).strip()
+        columns.append(name or f"Col {index + 1}")
+    return columns
+
+
 def _table_payload(
     grid: List[List[str]], truncated: bool, sheet_name: str = ""
 ) -> Dict[str, Any]:
     """Assemble the shared table payload from a header row plus data rows.
 
     CSV, TSV and XLSX all end up here, so the frontend Table, Profile, Chart and
-    Map views behave identically whatever the container.
+    Map views behave identically whatever the container; ``_header_columns()``
+    gives every column of the extracted header row a name, blank ones included.
     """
     headerless = bool(grid) and _is_numeric_row(grid[0])
     if headerless:
         columns = [f"Col {index + 1}" for index in range(len(grid[0]))]
         rows = [list(line) for line in grid]
     else:
-        columns = [str(cell).strip() for cell in grid[0]] if grid else []
+        columns = _header_columns(grid[0]) if grid else []
         rows = [list(line) for line in grid[1:]]
     payload: Dict[str, Any] = {
         "kind": "table",
@@ -651,13 +670,27 @@ def _parse_notebook_bytes(raw: bytes, truncated: bool) -> Dict[str, Any]:
     }
 
 
-def _parse_structured_bytes(raw: bytes, truncated: bool) -> Dict[str, Any]:
-    """JSON/GeoJSON from a bounded buffer; unparsable input degrades to text."""
+def _parse_structured_bytes(
+    raw: bytes, truncated: bool, ext: str = ""
+) -> Dict[str, Any]:
+    """JSON/GeoJSON from a bounded buffer; unparsable input degrades to text.
+
+    A ``.geojson`` cut at the byte budget can never be valid JSON, so the
+    fallback is flagged with ``geojson_truncated``: the viewer then explains that
+    the map preview limit — not the file — is what hides the geometry.
+    """
     text = _decode(raw)
     try:
         parsed = json.loads(text)
     except ValueError:
-        return {"kind": "text", "truncated": truncated, "content": text}
+        fallback: Dict[str, Any] = {
+            "kind": "text",
+            "truncated": truncated,
+            "content": text,
+        }
+        if truncated and str(ext).casefold() == ".geojson":
+            fallback["geojson_truncated"] = True
+        return fallback
     if isinstance(parsed, dict) and parsed.get("type") in GEOJSON_TYPES:
         return {"kind": "geojson", "geojson": parsed}
     return {
@@ -682,8 +715,21 @@ def _render_bytes(
     if kind == "notebook":
         return _parse_notebook_bytes(raw, truncated)
     if kind == "structured":
-        return _parse_structured_bytes(raw, truncated)
+        return _parse_structured_bytes(raw, truncated, file_extension(filename))
     return _parse_text_bytes(raw, truncated)
+
+
+def _build_preview_payload(payload: Dict[str, Any], limit: int) -> Dict[str, Any]:
+    """Attach the byte budget to a payload the byte limit actually cut.
+
+    The viewer derives its truncation banner from ``byte_limit`` instead of
+    hardcoding "256 KB", so a text file (256 KB) and a GeoJSON document (1 MB)
+    both report the number that really applies. Complete payloads carry no
+    budget at all: nothing was dropped, so there is nothing to explain.
+    """
+    if limit > 0 and payload.get("truncated"):
+        payload["byte_limit"] = int(limit)
+    return payload
 
 
 def _preview_bytes(
@@ -691,8 +737,34 @@ def _preview_bytes(
 ) -> Dict[str, Any]:
     """Fetch one direct file under its registry byte budget and render it."""
     raw, truncated = _fetch_bytes(url, limit)
-    return _render_bytes(kind, raw, truncated, filename)
+    payload = _render_bytes(kind, raw, truncated, filename)
+    return _build_preview_payload(payload, limit)
 
+
+def _preview_pdf(url: str) -> Dict[str, Any]:
+    """Inline a direct PDF as base64 instead of hot-linking its URL.
+
+    Zenodo answers its ``/content`` endpoints with ``Content-Disposition:
+    attachment``, so an ``<iframe src="https://…">`` would start a download
+    instead of rendering the document. The bytes are therefore read under the
+    same 8 MB budget a PDF inside an archive gets, and the overlay turns them
+    into a Blob URL the native viewer can paginate without any plugin.
+    """
+    raw, truncated = _fetch_bytes(url, MAX_INNER_PDF_BYTES)
+    if truncated:
+        limit_mb = MAX_INNER_PDF_BYTES // 1048576
+        return {
+            "kind": "unsupported",
+            "reason": (
+                f"PDF exceeds the {limit_mb} MB inline preview limit "
+                "— download original to view"
+            ),
+        }
+    return {
+        "kind": "pdf",
+        "content_base64": base64.b64encode(raw).decode("ascii"),
+        "byte_size": len(raw),
+    }
 
 
 class _HttpRangeFile(io.RawIOBase):
@@ -954,7 +1026,9 @@ def _preview_zip_member(url: str, inner: str) -> Dict[str, Any]:
             "from_zip": True,
         }
     else:
-        payload = _render_bytes(kind, raw, truncated, inner)
+        payload = _build_preview_payload(
+            _render_bytes(kind, raw, truncated, inner), limit
+        )
     payload["inner_path"] = inner
     return payload
 
@@ -985,7 +1059,7 @@ def build_preview(url: Any, name: Any = "", inner: Any = "") -> Dict[str, Any]:
     if kind == "image":
         return {"kind": "image", "image_url": target}
     if kind == "pdf":
-        return {"kind": "pdf", "pdf_url": target}
+        return _preview_pdf(target)
     return {"kind": "unsupported", "reason": _unsupported_reason(filename)}
 
 

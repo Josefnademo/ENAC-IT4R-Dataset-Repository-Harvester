@@ -279,6 +279,33 @@ class ByteParserTests(unittest.TestCase):
         self.assertFalse(payload["headerless"])
         self.assertEqual(payload["columns"], ["site", "value"])
 
+    def test_blank_header_cells_get_column_names(self) -> None:
+        """Trailing empty headers keep a name, so no view renders a blank line."""
+        payload = _parse_table_bytes(
+            b"Unit: Chemical shift (ppm),,\n1.2,3.4,5.6\n", False, ".csv"
+        )
+        self.assertEqual(
+            payload["columns"], ["Unit: Chemical shift (ppm)", "Col 2", "Col 3"]
+        )
+        self.assertFalse(payload["headerless"])
+        self.assertEqual(payload["rows"], [["1.2", "3.4", "5.6"]])
+
+    def test_whitespace_header_cell_gets_a_column_name(self) -> None:
+        payload = _parse_table_bytes(b"a,   ,c\n1,2,3\n", False, ".csv")
+        self.assertEqual(payload["columns"], ["a", "Col 2", "c"])
+
+    def test_xlsx_blank_header_cells_get_column_names(self) -> None:
+        payload = _parse_xlsx_bytes(
+            _xlsx_bytes(
+                [["Unit: Chemical shift (ppm)", None, None], [1.2, 3.4, 5.6]]
+            ),
+            False,
+        )
+        self.assertEqual(
+            payload["columns"], ["Unit: Chemical shift (ppm)", "Col 2", "Col 3"]
+        )
+        self.assertEqual(payload["rows"], [["1.2", "3.4", "5.6"]])
+
     def test_exactly_max_rows_is_reported_complete(self) -> None:
         body = "a,b\n" + "".join(f"{index},{index * 2}\n" for index in range(100))
         payload = _parse_table_bytes(body.encode("utf-8"), False, ".csv")
@@ -476,20 +503,43 @@ class ZipMemberTests(unittest.TestCase):
 
 
 class DirectPreviewTests(unittest.TestCase):
-    """Direct URLs dispatch through the same registry, without extra fetches."""
+    """Direct URLs dispatch through the same registry: images stay hot-linked,
+    PDFs are fetched once under their byte budget."""
 
-    def test_pdf_and_image_are_not_proxied(self) -> None:
-        pdf_url = "https://zenodo.org/api/records/1/files/paper.pdf"
-        self.assertEqual(
-            build_preview(pdf_url, "paper.pdf"),
-            {"kind": "pdf", "pdf_url": pdf_url},
-        )
+    def test_image_is_hot_linked(self) -> None:
         self.assertEqual(
             build_preview("https://zenodo.org/api/records/1/files/p.png", "p.png"),
             {
                 "kind": "image",
                 "image_url": "https://zenodo.org/api/records/1/files/p.png",
             },
+        )
+
+    def test_direct_pdf_is_inlined_as_base64(self) -> None:
+        """Zenodo serves /content as an attachment: an iframe would download it."""
+        pdf_url = "https://zenodo.org/api/records/1/files/paper.pdf"
+        raw = b"%PDF-1.4 fake pdf bytes"
+        with mock.patch.object(
+            preview, "_fetch_bytes", return_value=(raw, False)
+        ) as fetch:
+            payload = build_preview(pdf_url, "paper.pdf")
+        fetch.assert_called_once_with(pdf_url, MAX_INNER_PDF_BYTES)
+        self.assertEqual(payload["kind"], "pdf")
+        self.assertEqual(base64.b64decode(payload["content_base64"]), raw)
+        self.assertEqual(payload["byte_size"], len(raw))
+        self.assertNotIn("pdf_url", payload)
+
+    def test_oversized_direct_pdf_degrades_to_a_notice(self) -> None:
+        with mock.patch.object(
+            preview, "_fetch_bytes", return_value=(b"%PDF-" + b"x" * 64, True)
+        ):
+            payload = build_preview(
+                "https://zenodo.org/api/records/1/files/paper.pdf", "paper.pdf"
+            )
+        self.assertEqual(payload["kind"], "unsupported")
+        self.assertEqual(
+            payload["reason"],
+            "PDF exceeds the 8 MB inline preview limit — download original to view",
         )
 
     def test_text_and_table_dispatch(self) -> None:
@@ -548,6 +598,89 @@ class DirectPreviewTests(unittest.TestCase):
         self.assertEqual(payload["kind"], "unsupported")
         self.assertIn("Binary scientific format", payload["reason"])
 
+
+
+class PreviewBudgetMetadataTests(unittest.TestCase):
+    """Truncated payloads carry the byte budget the viewer banner displays."""
+
+    def test_preview_timeout_fails_fast(self) -> None:
+        """A stalled Zenodo file server must not freeze the modal for two minutes."""
+        self.assertEqual(preview.PREVIEW_TIMEOUT, 30)
+
+    def test_truncated_text_reports_byte_limit(self) -> None:
+        code_url = "https://zenodo.org/api/records/1/files/code.py"
+        with mock.patch.object(
+            preview, "_fetch_bytes", return_value=(b"print(1)\n", True)
+        ):
+            payload = build_preview(code_url, "code.py")
+        self.assertEqual(payload["kind"], "text")
+        self.assertTrue(payload["truncated"])
+        self.assertEqual(payload["byte_limit"], TEXT_BYTE_LIMIT)
+
+    def test_truncated_table_reports_byte_limit(self) -> None:
+        with mock.patch.object(
+            preview, "_fetch_bytes", return_value=(b"a,b\n1,2\n", True)
+        ):
+            payload = build_preview(CSV_URL, "a.csv")
+        self.assertEqual(payload["kind"], "table")
+        self.assertTrue(payload["truncated"])
+        self.assertEqual(payload["byte_limit"], TABULAR_BYTE_LIMIT)
+
+    def test_complete_payload_reports_no_byte_limit(self) -> None:
+        """Nothing was dropped, so there is no budget to explain in the banner."""
+        with mock.patch.object(
+            preview, "_fetch_bytes", return_value=(b"a,b\n1,2\n", False)
+        ):
+            payload = build_preview(CSV_URL, "a.csv")
+        self.assertFalse(payload["truncated"])
+        self.assertNotIn("byte_limit", payload)
+
+    def test_truncated_geojson_flags_the_map_limit(self) -> None:
+        geojson_url = "https://zenodo.org/api/records/1/files/map.geojson"
+        partial = b'{"type": "FeatureCollection", "features": [{"type": "Feature",'
+        with mock.patch.object(
+            preview, "_fetch_bytes", return_value=(partial, True)
+        ):
+            payload = build_preview(geojson_url, "map.geojson")
+        self.assertEqual(payload["kind"], "text")
+        self.assertTrue(payload["truncated"])
+        self.assertTrue(payload["geojson_truncated"])
+        self.assertEqual(payload["byte_limit"], STRUCTURED_BYTE_LIMIT)
+
+    def test_truncated_json_is_not_flagged_as_geojson(self) -> None:
+        json_url = "https://zenodo.org/api/records/1/files/meta.json"
+        with mock.patch.object(
+            preview, "_fetch_bytes", return_value=(b'{"a": 1,', True)
+        ):
+            payload = build_preview(json_url, "meta.json")
+        self.assertEqual(payload["kind"], "text")
+        self.assertTrue(payload["truncated"])
+        self.assertNotIn("geojson_truncated", payload)
+
+    def test_truncated_zip_member_reports_byte_limit(self) -> None:
+        archive = _zip_bytes({"code/plot.py": b"print('hello')\n" * 4})
+        with mock.patch.dict(preview.PREVIEW_REGISTRY, {".py": ("text", 16)}):
+            with _local_zip(archive):
+                payload = build_preview(
+                    ZIP_URL, "FigureData.zip", inner="code/plot.py"
+                )
+        self.assertEqual(payload["kind"], "text")
+        self.assertTrue(payload["truncated"])
+        self.assertEqual(payload["byte_limit"], 16)
+        self.assertEqual(payload["inner_path"], "code/plot.py")
+
+    def test_truncated_geojson_member_flags_the_map_limit(self) -> None:
+        partial = b'{"type": "FeatureCollection", "features": [{"type": "Feature",'
+        archive = _zip_bytes({"maps/site.geojson": partial})
+        with mock.patch.dict(preview.PREVIEW_REGISTRY, {".geojson": ("structured", 16)}):
+            with _local_zip(archive):
+                payload = build_preview(
+                    ZIP_URL, "FigureData.zip", inner="maps/site.geojson"
+                )
+        self.assertEqual(payload["kind"], "text")
+        self.assertTrue(payload["truncated"])
+        self.assertTrue(payload["geojson_truncated"])
+        self.assertEqual(payload["byte_limit"], 16)
 
 
 class FetchBytesTests(unittest.TestCase):
