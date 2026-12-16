@@ -17,6 +17,7 @@ from unittest import mock
 
 import requests
 
+from backend import config
 from backend import preview
 from backend import storage as storage_module
 from backend.models import HarvestRecord
@@ -379,6 +380,28 @@ class ByteParserTests(unittest.TestCase):
         text = _parse_structured_bytes(b"{not json", False)
         self.assertEqual(text["kind"], "text")
 
+    def test_json_extension_with_geojson_bodies_renders_a_map(self) -> None:
+        """A ``.json`` file usually carries GeoJSON: the body decides, not the name.
+
+        Repository records routinely ship ``sites.json`` instead of
+        ``sites.geojson``; classifying those as raw text would hide the map.
+        """
+        cases = {
+            "FeatureCollection": b'{"type": "FeatureCollection", "features": []}',
+            "Feature": b'{"type": "Feature", "geometry": null, "properties": {}}',
+            "GeometryCollection": b'{"type": "GeometryCollection", "geometries": []}',
+        }
+        for geo_type, raw in cases.items():
+            with self.subTest(geo_type=geo_type):
+                payload = _parse_structured_bytes(raw, False, ".json")
+                self.assertEqual(payload["kind"], "geojson")
+                self.assertEqual(payload["geojson"]["type"], geo_type)
+
+        plain = _parse_structured_bytes(
+            b'{"type": "dataset", "items": []}', False, ".json"
+        )
+        self.assertEqual(plain["kind"], "json")
+
 
 class ZipMemberTests(unittest.TestCase):
     """Central-directory listing and single-member extraction, all local."""
@@ -392,6 +415,12 @@ class ZipMemberTests(unittest.TestCase):
             [["site", "pH"], ["A", 7.1], ["B", 6.8]]
         ),
         "notebooks/analysis.ipynb": json.dumps(NOTEBOOK).encode("utf-8"),
+        #: GeoJSON detection is content-based, so the ``.json`` suffix must not
+        #: matter: both members below have to reach the Leaflet map path.
+        "maps/sites.geojson": b'{"type": "FeatureCollection", "features": []}',
+        "maps/sites.json": (
+            b'{"type": "FeatureCollection", "features": [{"type": "Feature"}]}'
+        ),
         "archives/nested.zip": _zip_bytes({"inner.csv": b"a,b\n1,2\n"}),
         "archives/raw.tar.gz": b"\x1f\x8b\x08\x00fake gzip bytes",
     }
@@ -465,6 +494,26 @@ class ZipMemberTests(unittest.TestCase):
         self.assertEqual(payload["kind"], "text")
         self.assertEqual(payload["format"], "markdown")
         self.assertIn("```python", payload["content"])
+
+    def test_geojson_member_renders_through_the_map_path(self) -> None:
+        """A ``.geojson`` member is parsed, never dumped as raw JSON text."""
+        with _local_zip(self.payload):
+            payload = build_preview(
+                ZIP_URL, "FigureData.zip", inner="maps/sites.geojson"
+            )
+        self.assertEqual(payload["kind"], "geojson")
+        self.assertEqual(payload["geojson"]["type"], "FeatureCollection")
+        self.assertEqual(payload["inner_path"], "maps/sites.geojson")
+
+    def test_json_member_with_a_feature_collection_renders_a_map(self) -> None:
+        """Archives often name GeoJSON ``sites.json``: detect it from the body."""
+        with _local_zip(self.payload):
+            payload = build_preview(
+                ZIP_URL, "FigureData.zip", inner="maps/sites.json"
+            )
+        self.assertEqual(payload["kind"], "geojson")
+        self.assertEqual(payload["geojson"]["features"], [{"type": "Feature"}])
+        self.assertEqual(payload["inner_path"], "maps/sites.json")
 
     def test_nested_archive_members_report_the_archive_reason(self) -> None:
         for inner in ("archives/nested.zip", "archives/raw.tar.gz"):
@@ -541,6 +590,16 @@ class DirectPreviewTests(unittest.TestCase):
             payload["reason"],
             "PDF exceeds the 8 MB inline preview limit — download original to view",
         )
+
+    def test_direct_json_with_a_feature_collection_becomes_geojson(self) -> None:
+        """A top-level ``.json`` download reaches the map without a ``.geojson`` name."""
+        url = "https://zenodo.org/api/records/1/files/sites.json"
+        raw = b'{"type": "FeatureCollection", "features": [{"type": "Feature"}]}'
+        with mock.patch.object(preview, "_fetch_bytes", return_value=(raw, False)):
+            payload = build_preview(url, "sites.json")
+        self.assertEqual(payload["kind"], "geojson")
+        self.assertEqual(payload["geojson"]["type"], "FeatureCollection")
+        self.assertNotIn("content", payload)
 
     def test_text_and_table_dispatch(self) -> None:
         code_url = "https://zenodo.org/api/records/1/files/code.py"
@@ -808,6 +867,19 @@ class ApiServerTests(unittest.TestCase):
         status, payload = self._get("/api/nope")
         self.assertEqual(status, 404)
         self.assertEqual(payload["error"], "unknown endpoint")
+
+    def test_favicon_is_served_as_a_real_icon(self) -> None:
+        """``GET /favicon.ico`` streams ``assets/icon.ico``: no 404, no empty 204."""
+        with urllib.request.urlopen(
+            self.base + "/favicon.ico", timeout=10
+        ) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers["Content-Type"], "image/x-icon")
+            body = response.read()
+        self.assertTrue(body.startswith(b"\x00\x00\x01\x00"))  # ICONDIR magic
+        self.assertEqual(
+            body, (config.BASE_DIR / "assets" / "icon.ico").read_bytes()
+        )
 
     def test_preview_rejects_invalid_requests(self) -> None:
         status, payload = self._get("/api/preview")

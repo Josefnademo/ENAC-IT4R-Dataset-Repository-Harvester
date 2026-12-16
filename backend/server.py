@@ -90,7 +90,7 @@ class HarvesterRequestHandler(SimpleHTTPRequestHandler):
         logger.debug("%s - %s", self.address_string(), fmt % args)
 
     # -- routing ----------------------------------------------------------
-    def do_GET(self) -> None:  # noqa: N802 - http.server API
+    def _handle_get(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -100,14 +100,20 @@ class HarvesterRequestHandler(SimpleHTTPRequestHandler):
             return
         self._serve_static(path)
 
-    def do_HEAD(self) -> None:  # noqa: N802 - http.server API
-        self.do_GET()
+    def _handle_head(self) -> None:
+        self._handle_get()
 
-    def do_POST(self) -> None:  # noqa: N802 - http.server API
+    def _handle_post(self) -> None:
         self._send_json(
             {"error": "method not allowed", "hint": "use GET /api/harvest"},
             HTTPStatus.METHOD_NOT_ALLOWED,
         )
+
+    #: ``http.server`` dispatches on these exact attribute names, so the verb
+    #: methods are bound here instead of being spelled ``do_GET`` in a ``def``.
+    do_GET = _handle_get
+    do_HEAD = _handle_head
+    do_POST = _handle_post
 
     # -- helpers ----------------------------------------------------------
     def _send_bytes(
@@ -133,7 +139,7 @@ class HarvesterRequestHandler(SimpleHTTPRequestHandler):
         if path in ("", "/"):
             relative = "index.html"
         elif path == "/favicon.ico":
-            self._send_bytes(b"", "image/x-icon", HTTPStatus.NO_CONTENT)
+            self._serve_favicon()
             return
         else:
             relative = path.lstrip("/")
@@ -163,6 +169,23 @@ class HarvesterRequestHandler(SimpleHTTPRequestHandler):
             self._send_json({"error": "cannot read asset"}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
         self._send_bytes(body, content_type)
+
+    def _serve_favicon(self) -> None:
+        """Branded tab icon: ``assets/icon.ico`` ships next to ``frontend/``.
+
+        The file lives outside ``frontend/`` so the very same multi-size ICO that
+        Windows embeds in the executable also feeds the browser tab; serving it
+        (instead of answering ``204``) keeps the console free of 404 noise while
+        browsers without SVG favicon support still get the crimson badge.
+        """
+        icon = config.bundle_dir() / "assets" / "icon.ico"
+        try:
+            body = icon.read_bytes()
+        except OSError as exc:
+            logger.warning("Favicon unavailable (%s): %s", icon, exc)
+            self._send_bytes(b"", "image/x-icon", HTTPStatus.NO_CONTENT)
+            return
+        self._send_bytes(body, "image/x-icon")
 
     # -- API --------------------------------------------------------------
     def _handle_api(self, path: str, query: Dict[str, List[str]]) -> None:

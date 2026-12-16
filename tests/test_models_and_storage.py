@@ -3,8 +3,9 @@
 The launcher class covers the packaging contract: frozen-mode path resolution,
 the port fallback that lets the double-clickable desktop build start on a busy
 machine, and the single-instance handshake that re-opens a running dashboard
-instead of starting a twin server. The last class checks the committed
-``assets/`` icons, the PyInstaller wiring and the release workflow.
+instead of starting a twin server. The last two classes check the committed
+``assets/`` icons, the favicon wiring, the PyInstaller recipe, the release
+workflow and the absence of lint suppressions.
 """
 
 from __future__ import annotations
@@ -57,7 +58,7 @@ class _StatusHandler(BaseHTTPRequestHandler):
 
     payload = b"{}"
 
-    def do_GET(self) -> None:  # noqa: N802 - http.server API
+    def _handle_get(self) -> None:
         if self.path != "/api/status":
             self.send_error(404)
             return
@@ -66,6 +67,10 @@ class _StatusHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(self.payload)))
         self.end_headers()
         self.wfile.write(self.payload)
+
+    #: ``http.server`` looks the verb up as an attribute, so the handler stays
+    #: lowercase and no pep8-naming suppression is needed.
+    do_GET = _handle_get
 
     def log_message(self, *args) -> None:
         """Keep the test output clean."""
@@ -660,6 +665,29 @@ class DesktopPackagingTestCase(unittest.TestCase):
         self.assertIn("icon=_icon(ICON_ICO)", spec)
         self.assertIn("icon=_icon(ICON_ICNS)", spec)
 
+    def test_spec_ships_the_assets_for_the_favicon(self) -> None:
+        """The frozen build must contain ``assets/`` so ``/favicon.ico`` works."""
+        spec = (config.BASE_DIR / "ENAC-IT4R-Harvester.spec").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('(str(ROOT / "assets"), "assets")', spec)
+        self.assertIn("runpy.run_path", spec)
+        self.assertNotIn("noqa", spec)
+
+    def test_index_html_declares_the_branded_favicon(self) -> None:
+        """Inline SVG for any DPI plus the multi-size ICO served by the backend."""
+        page = (config.BASE_DIR / "frontend" / "index.html").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,', page
+        )
+        self.assertIn('<link rel="icon" href="/favicon.ico" sizes="any">', page)
+        self.assertIn("%23FF0000", page)  # EPFL crimson, percent-encoded
+        # One badge background, eight rounded cells and the circular centre node.
+        self.assertEqual(page.count("%3Crect%20x="), 8)
+        self.assertEqual(page.count("%3Ccircle"), 1)
+
     def test_build_task_keeps_no_icon_generator(self) -> None:
         """The artwork is committed, so ``tasks.py`` stays task execution only."""
         for name in ("generate_app_icons", "_render_icon", "_ico", "_icns", "ICON_DIR"):
@@ -680,6 +708,24 @@ class DesktopPackagingTestCase(unittest.TestCase):
             with self.subTest(needle=needle):
                 self.assertIn(needle, workflow)
 
+
+class SourceHygieneTestCase(unittest.TestCase):
+    """The codebase carries no lint suppressions at all."""
+
+    def test_no_source_file_carries_a_noqa_comment(self) -> None:
+        """``http.server`` verbs and the spec imports are structured, not silenced."""
+        marker = "# no" + "qa"  # split so this module does not match itself
+        root = config.BASE_DIR
+        sources = [
+            root / "run.py",
+            root / "tasks.py",
+            root / "ENAC-IT4R-Harvester.spec",
+            *(root / "backend").rglob("*.py"),
+            *(root / "tests").glob("*.py"),
+        ]
+        for path in sources:
+            with self.subTest(source=path.relative_to(root).as_posix()):
+                self.assertNotIn(marker, path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

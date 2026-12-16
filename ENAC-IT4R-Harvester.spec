@@ -17,15 +17,19 @@ pre-built EPFL-crimson artwork (multi-size PNG-in-ICO, ICNS with ``ic08`` and
 ``ic07`` chunks).
 """
 
+import runpy
 import sys
 from pathlib import Path
 
 #: Injected by PyInstaller; the cwd fallback only helps spec-aware editors.
 ROOT = Path(globals().get("SPECPATH") or Path.cwd()).resolve()
 
-sys.path.insert(0, str(ROOT))
+#: Read once from the single source of truth without importing the package:
+#: ``runpy`` behaves exactly like an import but needs no ``sys.path`` setup, so
+#: the recipe needs no lint suppression at all.
+APP_VERSION = runpy.run_path(str(ROOT / "backend" / "config.py"))["APP_VERSION"]
 
-from backend.config import APP_VERSION  # noqa: E402 - needs sys.path above
+sys.path.insert(0, str(ROOT))
 
 #: Standard-library modules imported dynamically by the HTTP handlers and the
 #: preview parsers: they are listed explicitly so a refactor cannot drop them.
@@ -39,8 +43,13 @@ HIDDEN_IMPORTS = [
     "zipfile",
 ]
 
-#: ``frontend/`` is served straight from the bundle by ``backend.server``.
-DATAS = [(str(ROOT / "frontend"), "frontend")]
+#: ``frontend/`` is served straight from the bundle by ``backend.server``;
+#: ``assets/`` backs ``GET /favicon.ico`` so the frozen build serves the same ICO
+#: Windows embeds in the executable.
+DATAS = [
+    (str(ROOT / "frontend"), "frontend"),
+    (str(ROOT / "assets"), "assets"),
+]
 
 #: Committed EPFL-crimson artwork. The ICO carries every standard Windows size
 #: (256, 128, 64, 48, 32, 16) so Explorer's 48 px large-icon view keeps the badge

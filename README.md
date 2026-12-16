@@ -127,9 +127,9 @@ python -m unittest discover -s tests -v
 
 | Module | Covers |
 |---|---|
-| `tests/test_models_and_storage.py` | Normalization / typing / file-summary helpers, delta detection (`new` / `updated` / `unchanged`), superset DOI merge, JSON mirror rewrites, per-scope harvest-run retention, the desktop packaging contract (frozen `FRONTEND_DIR` / `DATA_DIR` resolution, port fallback, startup banner, flag-free CLI default, single-instance reuse and the `instance.json` handshake, console-title fallback) and the release contract (committed `assets/icon.ico` / `icon.icns` container parsing — 48 px entry included, spec icon wiring, workflow runner labels, artefact retention and GitHub Release publishing) |
+| `tests/test_models_and_storage.py` | Normalization / typing / file-summary helpers, delta detection (`new` / `updated` / `unchanged`), superset DOI merge, JSON mirror rewrites, per-scope harvest-run retention, the desktop packaging contract (frozen `FRONTEND_DIR` / `DATA_DIR` resolution, port fallback, startup banner, flag-free CLI default, single-instance reuse and the `instance.json` handshake, console-title fallback) and the release contract (committed `assets/icon.ico` / `icon.icns` container parsing — 48 px entry included, spec icon wiring, the inline SVG + `/favicon.ico` tab icon, workflow runner labels, artefact retention and GitHub Release publishing), plus a guard that no source file carries a lint suppression |
 | `tests/test_harvester.py` | Cross-repository funding de-duplication (one grant spelled two ways yields one badge, distinct grants survive), the `Retry-After` reader both scrapers import from `backend.scrapers`, and the JSON-mirror `last_run.id` parity with `harvest_runs` |
-| `tests/test_preview_and_api.py` | SSRF allow-list, `PREVIEW_REGISTRY` resolution, the shared byte parsers (headerless CSV, the 100-row cap boundary, stdlib `.xlsx`, `.ipynb` → Markdown, corrupt workbook), in-memory ZIP directory + member extraction (CSV, XLSX, notebook, source code, PDF, PNG, nested archives), archive notices, and live `create_server(port=0)` round-trips for every JSON endpoint |
+| `tests/test_preview_and_api.py` | SSRF allow-list, `PREVIEW_REGISTRY` resolution, the shared byte parsers (headerless CSV, the 100-row cap boundary, stdlib `.xlsx`, `.ipynb` → Markdown, corrupt workbook, GeoJSON detected from a `.json` body), in-memory ZIP directory + member extraction (CSV, XLSX, notebook, source code, PDF, PNG, `.json` / `.geojson` map members, nested archives), archive notices, and live `create_server(port=0)` round-trips for every JSON endpoint plus `GET /favicon.ico` |
 | `tests/test_e2e_playwright.py` | Cards, search, keyword badges and the preview modal in Chromium — including the `Table → Profile → Chart` tabs of the parsed CSV — failing on any console or page error; the fixture dates come from `date.today()` so the card is always inside the default window. Auto-skipped unless `playwright` is installed (`pip install playwright` then `playwright install chromium`) |
 
 The ZIP tests patch `_remote_zip_size` and `_HttpRangeFile` with an in-memory archive,
@@ -231,7 +231,9 @@ The icons are committed artwork rather than generated at build time: `assets/ico
 view keeps the badge instead of the default PyInstaller icon) and `assets/icon.icns`
 (`ic08` 256 px + `ic07` 128 px). Both show an EPFL-crimson rounded badge with a white
 data-node mark, so the build needs no Pillow, ImageMagick or conversion step. Windows
-embeds the `.ico` in the executable, macOS the `.icns` in the `.app` bundle.
+embeds the `.ico` in the executable, macOS the `.icns` in the `.app` bundle, and the
+dashboard tab reuses the same badge: an inline SVG favicon in `frontend/index.html` plus
+`GET /favicon.ico`, answered with `assets/icon.ico` by the local server.
 
 `.github/workflows/build-desktop.yml` runs the same tasks on `windows-2025` and
 `macos-26` — on `workflow_dispatch` and on every `v*` tag — right after
