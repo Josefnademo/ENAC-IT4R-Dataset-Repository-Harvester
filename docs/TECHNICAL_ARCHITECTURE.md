@@ -105,6 +105,9 @@ column. The sidebar is an independently scrollable rail — it is bounded to the
 `overscroll-behavior: contain`), so Hub Metrics and the Scraper Live Console stay reachable at
 any page scroll position without scrolling the card list to the bottom; below 960 px it reverts
 to `position: static`, `max-height: none`, `overflow-y: visible` and scrolls with the page.
+The rail is `460px` wide (`415px` under the `1180px` breakpoint) — the extra ~30 % over the
+original 356 px goes to the date presets, the search toggles and the Scraper Live Console,
+which are the three panels whose content wraps first.
 `frontend/app.js` is plain ES2017 with no build step and no framework; every string
 that reaches `innerHTML` passes through `escapeHtml()` first. `frontend/preview.js`
 (the preview overlay, loaded just before `app.js`) follows the same rule, including for
@@ -877,9 +880,10 @@ the `preview-open` scroll lock.
 | `backend/harvester.py` | Window resolution, parallel fetch, DOI merge (`_merge_pair()`, `_merge_funding()`) and run bookkeeping (the recorded `id` travels into the JSON mirror) | Change merge precedence in `_merge_pair()` or the funding de-duplication rule in `_funding_key()` |
 | `backend/storage.py` | SQLite schema, delta detection, JSON mirror, on-demand `file_summary` caching | Add a tracked field to `TRACKED_FIELDS` to make it delta-sensitive |
 | `backend/logger.py` | Ring-buffer log handler + cursor snapshots | Change `LOG_BUFFER_SIZE` for a longer console history |
-| `backend/server.py` | Static serving + JSON API | Add a new `/api/*` route in `_handle_api()` |
+| `backend/server.py` | Static serving + JSON API; instance handshake (`write_instance_record()` / `remove_instance_record()` on `data/instance.json`) | Add a new `/api/*` route in `_handle_api()` |
 | `frontend/preview.js` | The whole preview overlay: `previewState`, on-demand file inventory, session cache (`MAX_PREVIEW_CACHE`), the `Table \| Profile \| Chart \| Map` views over one tabular payload, row/ZIP filters, clickable ZIP members with breadcrumb, Markdown renderer (also used for notebooks), image/PDF/unsupported/GeoJSON renderers and the lazy Leaflet loader | Member previewability comes from `state.previewExtensions` (the backend registry), so new member types need no change here; a new view goes in `renderPreviewPayload()`, and a new toggle reuses the delegated `[data-*]` click handler in `initPreview()` |
 | `frontend/app.js` | Rendering, filtering, exports, adaptive log polling (`scheduleLogPoll()`), and the single-control collapsible contract (`collapsiblePill()`, `renderCollapsibleText()` for prose, `renderCollapsibleItems()` for lists, behind one `[data-collapsible-toggle]` handler) | Field renderers are centralized in `metaList()`, `renderAuthors()`, `renderHeaderBadges()`, `renderFunding()` and `renderKeywords()`; the label vocabulary in `SOURCE_LABELS` and `FALLBACK_FILTERS`; preview entry points in `frontend/preview.js` |
+| `ENAC-IT4R-Harvester.spec` | PyInstaller recipe for the zero-install desktop build: `frontend/` as data, explicit stdlib hidden imports, one-file `console=True` EXE on every platform, branded `icon=` for `EXE`/`BUNDLE` via `_icon()`, macOS `BUNDLE` (§11) | A new bundled folder goes in `DATAS`, a dynamically imported module in `HIDDEN_IMPORTS`, a macOS metadata key in `info_plist` |
 
 **Design rules kept throughout:** no third-party Python package beyond `requests`; no
 JavaScript build step or framework; no credentials or environment-specific values; every
@@ -899,7 +903,7 @@ python tasks.py check    # compileall + node --check on both JS files + this sui
 
 | Module | Coverage |
 |---|---|
-| `test_models_and_storage.py` | `HarvestRecord` helpers and file summaries; delta detection across `new` / `updated` / `unchanged`; superset merge that must survive a later partial harvest; `update_file_summary()` mirroring; `MAX_RUNS_PER_SCOPE` retention |
+| `test_models_and_storage.py` | `HarvestRecord` helpers and file summaries; delta detection across `new` / `updated` / `unchanged`; superset merge that must survive a later partial harvest; `update_file_summary()` mirroring; `MAX_RUNS_PER_SCOPE` retention; and the desktop packaging contract (frozen `FRONTEND_DIR` / `DATA_DIR` resolution for the portable and per-user cases, `find_available_port()` on a busy socket, the startup banner, the flag-free CLI default, single-instance reuse through `instance.json` + `/api/status` against a threaded stub server, the console-title fallback, `.ico` / `.icns` container parsing and the workflow/release assertions) |
 | `test_harvester.py` | Cross-repository funding de-duplication (`"Fostering … Exascale"` and `"FOSTERING … EXASCALE (EoCoE-III)"` collapse to one badge while distinct grants survive); the `Retry-After` reader both scrapers import from `backend.scrapers`; and the JSON-mirror parity of `last_run.id` — one mocked `execute_harvest()` writes the same row id to `harvest_runs` and to `dataset_cache.json` |
 | `test_preview_and_api.py` | SSRF allow-list, `resolve_preview_spec()` matrix, `supported_preview_extensions()`, the shared table/structured parsers, in-memory ZIP central directory and member extraction (CSV, code, PDF, PNG, 404/413 cases), direct PDF/image dispatch, and a real `create_server(port=0)` instance serving `/api/data`, `/api/filters`, `/api/logs`, `/api/status`, `/api/preview` and `/api/record-files` |
 | `test_e2e_playwright.py` | Optional Chromium walkthrough (cards, search, keyword badge, preview modal with the `Table → Profile → Chart` tabs, `Escape`); the fixture dates are generated from `date.today()`, so the card always falls inside the default seven-day window, and the run fails on any console error or uncaught page error. Skipped with `unittest.skipUnless` when `playwright` is not installed |
@@ -908,4 +912,119 @@ The ZIP cases patch `_remote_zip_size()` and `_HttpRangeFile` with a buffered ar
 the remote-inspection code runs unmodified without contacting Zenodo; the harvest cases patch
 both `fetch_*_records()` functions and `get_storage()`; the API cases patch
 `storage._default_storage` with a temporary SQLite database.
+
+---
+
+## 11. Desktop packaging (zero-install `.exe` / `.app`)
+
+`run.py` stays the only entry point: PyInstaller freezes that exact file, so there is no
+second startup path to keep in sync with the source one.
+
+### 11.1 Frozen-mode paths
+
+`backend/config.py` resolves every path at import time from
+`is_frozen()` = `bool(getattr(sys, "frozen", False))`:
+
+| Constant | Source run | Frozen run |
+|---|---|---|
+| `FRONTEND_DIR` | `<repo>/frontend` | `<sys._MEIPASS>/frontend` — the `--onefile` bootloader unpacks the bundled `datas` there before Python starts |
+| `DATA_DIR` | `<repo>/data` | `<dir of sys.executable>/data` when that folder already exists (portable / pre-seeded demo mode), otherwise `~/.enac-it4r-harvester/data` |
+| `DB_PATH` / `JSON_MIRROR_PATH` | `DATA_DIR/harvester.db`, `DATA_DIR/dataset_cache.json`, still overridable with `HARVESTER_DB` / `HARVESTER_JSON_MIRROR` | idem |
+
+The per-user fallback is what makes the macOS bundle work: an `.app` — and especially its
+Gatekeeper-translocated copy under `/private/var/folders/…` — must be treated as read-only,
+so state never lives inside it. `data_dir()` deliberately does not create the folder;
+`Storage.__init__` already runs `mkdir(parents=True, exist_ok=True)`, which keeps a
+read-only portable volume an explicit error instead of a silent fallback to another path.
+
+### 11.2 Zero-flag startup
+
+Double-clicking the launcher passes no arguments, so when frozen `run.py`:
+
+1. checks for an instance that is already serving (§11.3) and, if one answers
+   `/api/status`, opens its URL and exits `0` — no second server, no second port;
+2. probes `find_available_port(host, port, max_tries=20)` — ports `8080 … 8099` — by
+   binding and immediately closing a throw-away socket. `SO_REUSEADDR` is
+   intentionally **not** set: on Windows it would let the probe "succeed" on a port
+   another process is already listening on and the fallback would never trigger. When
+   the port differs from `--port`, a `[WARNING] Port N is already in use - using M
+   instead.` line is logged so the switch is never silent;
+3. opens `http://127.0.0.1:<actual port>/` in the default browser unless `--no-open` is
+   passed;
+4. prints `ENAC-IT4R Harvester running at http://127.0.0.1:<port> — close this window to
+   stop` and serves until the console window is closed (closing it terminates the
+   process tree, which is the documented stop gesture). On Windows the window is titled
+   `ENAC-IT4R Dataset Harvester` through `SetConsoleTitleW` (best effort: a detached or
+   redirected console simply keeps its default title).
+
+From source nothing changes: the browser stays opt-in (`--open`), the same default port
+is used, and only a busy port now falls back instead of exiting with an error.
+
+### 11.3 Single instance
+
+Serving twice from the same `data/` folder would mean two SQLite writers and two ports, so
+the launcher is single-instance:
+
+* `backend.server.write_instance_record()` runs right after `create_server()` (the bound
+  port is therefore the real one, `--port 0` included) and writes
+  `data/instance.json` = `{"pid", "port", "url"}`; `remove_instance_record()` deletes it in
+  `serve()`'s `finally` block and again from an `atexit` hook, and refuses to delete a file
+  whose `pid` is not the current process (a newer instance may have overwritten it);
+* `run.find_running_instance()` reads that file and probes
+  `GET http://<host>:<port>/api/status` with `timeout=0.35` s. Only a JSON body whose
+  `app` field equals `config.APP_NAME` counts, so an unrelated server on 8080 is never
+  reused. If the file is missing or stale the launcher scans `8080 … 8099`, skipping ports
+  that can still be bound (nothing listens there) and probing only the occupied ones;
+* on a hit, `main()` calls `webbrowser.open(url)` (unless `--no-open`), prints
+  `ENAC-IT4R Harvester is already running at <url> — opened in browser.` and returns `0`
+  before any port is bound.
+
+The handshake file lives next to `harvester.db`, so the "portable mode" and per-user
+folder decisions of §11.1 apply to it unchanged; a read-only volume only produces a
+warning, never a startup failure.
+
+### 11.4 Build pipeline
+
+| Step | Command / file | Result |
+|---|---|---|
+| Dependencies | `pip install -r requirements-build.txt` (`pyinstaller>=6.10`) | build-only; `requirements.txt` stays `requests` |
+| Icons | `generate_app_icons()` at the start of `python tasks.py build` | `build/icons/app_icon.ico` (256 / 64 / 32 / 16 px) and `build/icons/app_icon.icns` (`ic08`, `ic07`) — see §11.5 |
+| Freeze | `python tasks.py build` → `pyinstaller --clean --noconfirm ENAC-IT4R-Harvester.spec` | `dist/ENAC-IT4R-Harvester.exe` (Windows) or `dist/ENAC-IT4R-Harvester.app` (macOS) |
+| Package | same command stages the artefact under `build/desktop-package/` | `dist/ENAC-IT4R-Harvester-<os>.zip`, artefact at the zip root (no nested folder) |
+| Seed | `python tasks.py build --seed-data` | copies `data/` next to the Windows executable, so `data_dir()` selects portable mode |
+| CI | `.github/workflows/build-desktop.yml` | `windows-2025` + `macos-26`, `python tasks.py check` first, both zips uploaded as artefacts kept 30 days on `workflow_dispatch` and every `v*` tag |
+| Release | same workflow, tagged runs only | `git merge-base --is-ancestor HEAD origin/main` must pass (full-history checkout), then `softprops/action-gh-release@v2` attaches both zips to the GitHub Release |
+
+`console=True` and the one-file layout are deliberate on both platforms: the console
+window is the only live view of the harvest log in the packaged app (the dashboard
+streams it too, but the window must stay open for the process to live), and
+`BUNDLE(..., bundle_identifier="ch.epfl.enac.it4r.harvester")` gives macOS its
+double-clickable bundle around the very same binary. `HIDDEN_IMPORTS` lists the
+standard-library modules the HTTP handler and the preview parsers import dynamically
+(`csv`, `http.server`, `socketserver`, `sqlite3`, `urllib.request`,
+`xml.etree.ElementTree`, `zipfile`), so an import refactor cannot silently produce a
+launcher that fails at first click.
+
+### 11.5 Branded application icon
+
+The launcher carries the EPFL-crimson mark instead of PyInstaller's default icon: a
+rounded `#FF0000` badge holding a white data-node mark — a 3×3 grid of rounded cells
+whose centre is a bigger circular node. `tasks.py` draws it from scratch with `struct`
+and `zlib` only, so `requirements-build.txt` stays PyInstaller-only:
+
+| Piece | Function | Detail |
+|---|---|---|
+| Raster | `_render_icon(size)` | each pixel averages 3×3 sub-samples (2×2 above 64 px), so the rounded outline and the cells stay anti-aliased at every size; alpha carries the badge silhouette |
+| Mark | `_mark_shapes(size)` | three columns from 32 px up; two columns on the 16 px favicon, where a 3×3 grid would blur into one blob |
+| PNG | `_png(size, rows)` | `IHDR` (8-bit RGBA, colour type 6) + a single deflated `IDAT` + `IEND`, filter type 0 per scanline |
+| `.ico` | `_ico(images)` | `ICONDIR` (`00 00 01 00`) + one 16-byte `ICONDIRENTRY` per size (256 / 64 / 32 / 16); a width/height byte of `0` encodes 256, and the payload is PNG-compressed (Vista+ format) |
+| `.icns` | `_icns(chunks)` | `icns` magic + total file length, then the `ic08` (256 px) and `ic07` (128 px) chunks, each length-prefixed |
+
+`ENAC-IT4R-Harvester.spec` reads them through `_icon()`, which returns `None` when a file
+is absent, so the recipe still runs if the freeze step is invoked on its own:
+`EXE(..., icon=build/icons/app_icon.ico)` on Windows and
+`BUNDLE(..., icon=build/icons/app_icon.icns)` on macOS. `ICON_DIR` lives under the
+git-ignored `build/` tree, so nothing binary is committed and the icons are regenerated
+on every build; `tests/test_models_and_storage.py` parses both containers (magic,
+declared length, entry count, offsets, chunk tags) to keep the generator valid.
 

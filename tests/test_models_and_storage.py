@@ -1,11 +1,32 @@
-"""Regression tests for the data model and the SQLite persistence layer."""
+"""Regression tests for the data model, SQLite persistence and the launcher.
+
+The launcher class covers the packaging contract: frozen-mode path resolution,
+the port fallback that lets the double-clickable desktop build start on a busy
+machine, and the single-instance handshake that re-opens a running dashboard
+instead of starting a twin server. The last class checks the branded icon
+generator and the release workflow.
+"""
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
+import os
+import socket
+import struct
+import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
+import run as launcher
+import tasks as build_tasks
+from backend import config
+from backend import server as backend_server
 from backend.config import MAX_RUNS_PER_SCOPE
 from backend.models import (
     PUBLICATION_CLASS,
@@ -18,6 +39,48 @@ from backend.models import (
     split_keywords,
 )
 from backend.storage import Storage
+from run import (
+    CONSOLE_TITLE,
+    build_parser,
+    find_available_port,
+    find_running_instance,
+    print_startup_banner,
+    set_console_title,
+)
+
+#: ``\\x89PNG`` signature shared by every image the icon generator embeds.
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+class _StatusHandler(BaseHTTPRequestHandler):
+    """Minimal stand-in for the harvester's ``/api/status`` endpoint."""
+
+    payload = b"{}"
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server API
+        if self.path != "/api/status":
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(self.payload)))
+        self.end_headers()
+        self.wfile.write(self.payload)
+
+    def log_message(self, *args) -> None:
+        """Keep the test output clean."""
+
+
+def start_status_server(payload: dict) -> tuple:
+    """Serve *payload* as ``/api/status`` on a free loopback port."""
+    body = json.dumps(payload).encode("utf-8")
+    handler = type("_Handler", (_StatusHandler,), {"payload": body})
+    server = ThreadingHTTPServer((config.HOST, 0), handler)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    return server, server.server_address[1]
 
 
 class ModelsTestCase(unittest.TestCase):
@@ -302,6 +365,319 @@ class StorageTestCase(unittest.TestCase):
             sorted(run["run_at"] for run in dataset_runs),
             ["2026-01-02T00:00:00+00:00", "2026-01-03T00:00:00+00:00"],
         )
+
+
+class DesktopLauncherTestCase(unittest.TestCase):
+    """Frozen-mode paths and the port fallback of the desktop build."""
+
+    def test_source_run_keeps_the_repository_layout(self) -> None:
+        """``python run.py`` must behave exactly as before the packaging work."""
+        self.assertFalse(config.is_frozen())
+        self.assertEqual(config.bundle_dir(), config.BASE_DIR)
+        self.assertEqual(config.frontend_dir(), config.BASE_DIR / "frontend")
+        self.assertEqual(config.data_dir(), config.BASE_DIR / "data")
+        self.assertEqual(config.FRONTEND_DIR, config.BASE_DIR / "frontend")
+        self.assertEqual(config.DATA_DIR, config.BASE_DIR / "data")
+
+    def test_is_frozen_reads_the_pyinstaller_flag(self) -> None:
+        with mock.patch.object(sys, "frozen", True, create=True):
+            self.assertTrue(config.is_frozen())
+        self.assertFalse(config.is_frozen())
+
+    def test_frozen_frontend_dir_points_into_the_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            with mock.patch.object(sys, "frozen", True, create=True):
+                with mock.patch.object(sys, "_MEIPASS", str(bundle), create=True):
+                    self.assertEqual(config.bundle_dir().resolve(), bundle.resolve())
+                    self.assertEqual(
+                        config.frontend_dir().resolve(),
+                        (bundle / "frontend").resolve(),
+                    )
+
+    def test_frozen_data_dir_prefers_a_portable_folder(self) -> None:
+        """A ``data/`` folder next to the executable wins (pre-seeded demo)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "app"
+            (app / "data").mkdir(parents=True)
+            with mock.patch.object(sys, "frozen", True, create=True):
+                with mock.patch.object(
+                    sys, "executable", str(app / "ENAC-IT4R-Harvester.exe")
+                ):
+                    self.assertEqual(
+                        config.data_dir().resolve(), (app / "data").resolve()
+                    )
+
+    def test_frozen_data_dir_falls_back_to_the_user_folder(self) -> None:
+        """Without a portable folder the app writes to ``~/.enac-it4r-harvester``."""
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "app"
+            app.mkdir()
+            home = Path(tmp) / "home"
+            home.mkdir()
+            with mock.patch.object(sys, "frozen", True, create=True):
+                with mock.patch.object(
+                    sys, "executable", str(app / "ENAC-IT4R-Harvester.exe")
+                ):
+                    with mock.patch.object(Path, "home", return_value=home):
+                        self.assertEqual(
+                            config.data_dir(),
+                            home / config.USER_STATE_DIRNAME / "data",
+                        )
+
+    def test_find_available_port_keeps_a_free_preferred_port(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind((config.HOST, 0))
+            free_port = probe.getsockname()[1]
+        self.assertEqual(find_available_port(config.HOST, free_port), free_port)
+
+    def test_find_available_port_skips_an_occupied_port(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy:
+            busy.bind((config.HOST, 0))
+            busy.listen(1)
+            occupied = busy.getsockname()[1]
+            found = find_available_port(config.HOST, occupied, max_tries=5)
+            # The chosen port must really be bindable while the other one listens.
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as check:
+                check.bind((config.HOST, found))
+        self.assertNotEqual(found, occupied)
+        self.assertGreater(found, occupied)
+        self.assertLess(found, occupied + 5)
+
+    def test_find_available_port_gives_up_clearly(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy:
+            busy.bind((config.HOST, 0))
+            busy.listen(1)
+            occupied = busy.getsockname()[1]
+            with self.assertRaises(RuntimeError) as caught:
+                find_available_port(config.HOST, occupied, max_tries=1)
+        self.assertIn(str(occupied), str(caught.exception))
+
+    def test_startup_banner_announces_the_actual_port(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            print_startup_banner("127.0.0.1", 8081)
+        banner = output.getvalue()
+        self.assertIn("ENAC-IT4R Harvester running at http://127.0.0.1:8081", banner)
+        self.assertIn("close this window to stop", banner)
+
+    def test_cli_keeps_the_flag_free_desktop_default(self) -> None:
+        """No flag at all must stay valid: that is how the .exe/.app launches."""
+        args = build_parser().parse_args([])
+        self.assertEqual(args.port, config.PORT)
+        self.assertFalse(args.open)
+        self.assertFalse(args.no_open)
+        self.assertTrue(build_parser().parse_args(["--no-open"]).no_open)
+
+    def test_second_launch_reuses_the_running_instance(self) -> None:
+        """A live dashboard is re-opened in the browser, never duplicated."""
+        instance = {"pid": 4242, "port": 8095, "url": "http://127.0.0.1:8095/"}
+        output = io.StringIO()
+        with (
+            mock.patch.object(launcher, "find_running_instance", return_value=instance),
+            mock.patch.object(launcher, "find_available_port") as bind,
+            mock.patch.object(launcher, "set_console_title"),
+            mock.patch.object(launcher.webbrowser, "open") as opened,
+            mock.patch("backend.server.serve") as serve,
+            contextlib.redirect_stdout(output),
+        ):
+            code = launcher.main([])
+
+        self.assertEqual(code, 0)
+        opened.assert_called_once_with("http://127.0.0.1:8095/")
+        serve.assert_not_called()
+        bind.assert_not_called()
+        banner = output.getvalue()
+        self.assertIn("is already running at http://127.0.0.1:8095/", banner)
+        self.assertIn("opened in browser", banner)
+
+    def test_second_launch_honours_no_open(self) -> None:
+        """``--no-open`` reuses the instance without launching a browser."""
+        instance = {"pid": 4242, "port": 8095, "url": "http://127.0.0.1:8095/"}
+        output = io.StringIO()
+        with (
+            mock.patch.object(launcher, "find_running_instance", return_value=instance),
+            mock.patch.object(launcher, "find_available_port") as bind,
+            mock.patch.object(launcher, "set_console_title"),
+            mock.patch.object(launcher.webbrowser, "open") as opened,
+            mock.patch("backend.server.serve") as serve,
+            contextlib.redirect_stdout(output),
+        ):
+            code = launcher.main(["--no-open"])
+
+        self.assertEqual(code, 0)
+        opened.assert_not_called()
+        serve.assert_not_called()
+        bind.assert_not_called()
+        self.assertIn("browser left closed (--no-open)", output.getvalue())
+
+    def test_find_running_instance_reads_the_handshake_file(self) -> None:
+        """``instance.json`` plus a live ``/api/status`` is enough - no port scan."""
+        server, port = start_status_server(
+            {"app": config.APP_NAME, "version": config.APP_VERSION}
+        )
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            record = Path(tmp) / "instance.json"
+            record.write_text(
+                json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "port": port,
+                        "url": f"http://{config.HOST}:{port}/",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(config, "INSTANCE_PATH", record):
+                found = find_running_instance(config.HOST, config.PORT)
+
+        self.assertIsNotNone(found)
+        self.assertEqual(found["port"], port)
+        self.assertEqual(found["url"], f"http://{config.HOST}:{port}/")
+        self.assertEqual(found["pid"], os.getpid())
+
+    def test_find_running_instance_ignores_another_application(self) -> None:
+        """Whatever else answers on the port is not reused: only this app counts."""
+        server, port = start_status_server({"app": "Some Other Dashboard"})
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            record = Path(tmp) / "instance.json"
+            record.write_text(json.dumps({"pid": 1, "port": port}), encoding="utf-8")
+            with mock.patch.object(config, "INSTANCE_PATH", record):
+                # max_tries=0 disables the scan: only the handshake file is probed.
+                found = find_running_instance(config.HOST, config.PORT, max_tries=0)
+
+        self.assertIsNone(found)
+
+    def test_instance_record_is_written_and_removed(self) -> None:
+        """The handshake file belongs to one pid and is deleted on shutdown."""
+        with tempfile.TemporaryDirectory() as tmp:
+            record = Path(tmp) / "instance.json"
+            with mock.patch.object(config, "INSTANCE_PATH", record):
+                backend_server.write_instance_record("127.0.0.1", 8123)
+                payload = json.loads(record.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    payload,
+                    {"pid": os.getpid(), "port": 8123, "url": "http://127.0.0.1:8123/"},
+                )
+
+                backend_server.remove_instance_record()
+                self.assertFalse(record.exists())
+
+                # A record left behind by another process must survive.
+                record.write_text(json.dumps({"pid": os.getpid() + 1}), encoding="utf-8")
+                backend_server.remove_instance_record()
+                self.assertTrue(record.exists())
+
+    def test_console_title_is_set_and_never_fatal(self) -> None:
+        """Purely cosmetic on Windows, and a failed call never stops the server."""
+        fake_os = mock.Mock()
+        fake_os.name = "nt"
+        fake_ctypes = mock.Mock()
+        title_call = fake_ctypes.windll.kernel32.SetConsoleTitleW
+
+        with mock.patch.object(launcher, "os", fake_os):
+            with mock.patch.object(launcher, "ctypes", fake_ctypes):
+                set_console_title()
+                title_call.assert_called_once_with(CONSOLE_TITLE)
+
+                title_call.side_effect = OSError("no console attached")
+                set_console_title()  # swallowed
+
+        fake_os.name = "posix"
+        title_call.reset_mock()
+        with mock.patch.object(launcher, "os", fake_os):
+            with mock.patch.object(launcher, "ctypes", fake_ctypes):
+                set_console_title()
+        title_call.assert_not_called()
+
+
+class DesktopPackagingTestCase(unittest.TestCase):
+    """Branded icon generator, PyInstaller wiring and the release workflow."""
+
+    def test_icon_generator_writes_a_valid_ico(self) -> None:
+        """PNG-in-ICO with the four launcher sizes, every offset in bounds."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.redirect_stdout(io.StringIO()):
+                ico_path, _ = build_tasks.generate_app_icons(Path(tmp))
+            self.assertEqual(ico_path.name, "app_icon.ico")
+            data = ico_path.read_bytes()
+
+        self.assertTrue(data.startswith(b"\x00\x00\x01\x00"))
+        count = struct.unpack("<H", data[4:6])[0]
+        self.assertEqual(count, len(build_tasks.ICO_SIZES))
+
+        entries_end = 6 + 16 * count
+        for index in range(count):
+            entry = struct.unpack("<BBBBHHII", data[6 + 16 * index : 22 + 16 * index])
+            width, height, _colours, _reserved, planes, depth, length, offset = entry
+            size = build_tasks.ICO_SIZES[index]
+            self.assertEqual(width or 256, size)
+            self.assertEqual(height or 256, size)
+            self.assertEqual(planes, 1)
+            self.assertEqual(depth, 32)
+            self.assertGreater(length, 0)
+            self.assertGreaterEqual(offset, entries_end)
+            self.assertLessEqual(offset + length, len(data))
+            self.assertEqual(data[offset : offset + 8], PNG_SIGNATURE)
+
+    def test_icon_generator_writes_a_valid_icns(self) -> None:
+        """Apple container: ``icns`` magic, exact length, ic08 + ic07 PNG chunks."""
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.redirect_stdout(io.StringIO()):
+                _, icns_path = build_tasks.generate_app_icons(Path(tmp))
+            self.assertEqual(icns_path.name, "app_icon.icns")
+            data = icns_path.read_bytes()
+
+        self.assertTrue(data.startswith(b"icns"))
+        self.assertEqual(struct.unpack(">I", data[4:8])[0], len(data))
+
+        tags = []
+        offset = 8
+        while offset < len(data):
+            tag = data[offset : offset + 4]
+            length = struct.unpack(">I", data[offset + 4 : offset + 8])[0]
+            self.assertGreater(length, 8)
+            self.assertLessEqual(offset + length, len(data))
+            self.assertEqual(data[offset + 8 : offset + 16], PNG_SIGNATURE)
+            tags.append(tag)
+            offset += length
+
+        self.assertEqual(offset, len(data))
+        self.assertEqual(
+            tags, [tag.encode("ascii") for tag, _ in build_tasks.ICNS_CHUNKS]
+        )
+
+    def test_spec_embeds_the_generated_icons(self) -> None:
+        """The PyInstaller recipe reads exactly the files the build task writes."""
+        spec = (config.BASE_DIR / "ENAC-IT4R-Harvester.spec").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('"build" / "icons" / "app_icon.ico"', spec)
+        self.assertIn('"build" / "icons" / "app_icon.icns"', spec)
+        self.assertIn("icon=_icon(ICON_ICO)", spec)
+        self.assertIn("icon=_icon(ICON_ICNS)", spec)
+        self.assertIn("generate_app_icons", spec)
+
+    def test_release_workflow_matches_the_documented_pipeline(self) -> None:
+        """Runner labels, artefact retention and GitHub Release."""
+        workflow = (
+            config.BASE_DIR / ".github" / "workflows" / "build-desktop.yml"
+        ).read_text(encoding="utf-8")
+        for needle in (
+            "windows-2025",
+            "macos-26",
+            "retention-days: 30",
+            "softprops/action-gh-release@v2",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, workflow)
+
 
 
 if __name__ == "__main__":

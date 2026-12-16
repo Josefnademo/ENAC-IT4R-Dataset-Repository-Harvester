@@ -30,12 +30,16 @@ through their public APIs, anonymously, within their published rate limits.
 
 ```
 .
-├─ run.py                          CLI entry point (dashboard or headless harvest)
-├─ tasks.py                        cross-platform task runner (run / test / check / harvest / clean)
+├─ run.py                          CLI entry point (dashboard with single-instance handshake, or headless harvest)
+├─ tasks.py                        task runner (run / test / check / harvest / build / clean) + stdlib icon generator
+├─ ENAC-IT4R-Harvester.spec        PyInstaller recipe for the desktop launcher (.exe / .app)
 ├─ Makefile                        same targets for shells that have make
 ├─ requirements.txt                requests only
+├─ requirements-build.txt          pyinstaller only (build-time, never a runtime dependency)
+├─ .github/workflows/
+│  └─ build-desktop.yml            CI: QA gate, Windows/macOS zips, GitHub Release on v*
 ├─ backend/
-│  ├─ config.py                    verified API constraints, resource taxonomy, paths
+│  ├─ config.py                    verified API constraints, resource taxonomy, source/bundle paths
 │  ├─ models.py                    HarvestRecord + cleaning / typing / file-summary helpers
 │  ├─ preview.py                   bounded, SSRF-guarded file preview (incl. remote ZIP)
 │  ├─ scrapers/zenodo.py           Zenodo (InvenioRDM) client
@@ -45,7 +49,7 @@ through their public APIs, anonymously, within their published rate limits.
 │  ├─ logger.py                    ring-buffer logger feeding the console
 │  └─ server.py                    threading HTTP server, static + JSON API
 ├─ frontend/                       index.html, styles.css, preview.js, app.js (no build step)
-├─ tests/                          offline unittest suite (models, storage, preview, API, optional E2E)
+├─ tests/                          offline unittest suite (models, storage, launcher, preview, API, optional E2E)
 ├─ docs/
 │  ├─ TECHNICAL_ARCHITECTURE.md    end-to-end design and verified API behaviour
 │  └─ recon/                       Phase 1 probe artefacts (evidence for the taxonomy)
@@ -71,9 +75,14 @@ pip install -r requirements.txt
 ### Dashboard
 
 ```bash
-python run.py                # http://127.0.0.1:8080/
+python run.py                # http://127.0.0.1:8080/ (8081… if 8080 is taken)
 python run.py --port 9000 --open
+python run.py --no-open      # never launch a browser
 ```
+
+The dashboard always binds the first free port in `8080 … 8099`, so a second
+instance (or any other program holding 8080) cannot stop the app from starting; the
+console prints the URL it actually uses.
 
 The first launch shows an empty state until a harvest is executed from the UI
 (**Run Scraper (Live API)**). Reloading the page never calls the upstream APIs.
@@ -89,6 +98,7 @@ shells without `make` (Windows PowerShell or `cmd`):
 | `make test` | `python tasks.py test` | Run the full regression suite (`python -m unittest discover -s tests -v`) |
 | `make check` | `python tasks.py check` | Compile Python, `node --check` both frontend scripts, then run the tests |
 | `make harvest` | `python tasks.py harvest` | Seven-day dataset harvest, headless |
+| `make build` | `python tasks.py build` | Package the desktop app into `dist/ENAC-IT4R-Harvester-<os>.zip` (`--seed-data` ships `data/`) |
 | `make clean` | `python tasks.py clean` | Remove `__pycache__/` directories and stray `.pyc` files |
 
 `make` calls `python` by default; point it at a virtual environment with
@@ -116,7 +126,7 @@ python -m unittest discover -s tests -v
 
 | Module | Covers |
 |---|---|
-| `tests/test_models_and_storage.py` | Normalization / typing / file-summary helpers, delta detection (`new` / `updated` / `unchanged`), superset DOI merge, JSON mirror rewrites, and per-scope harvest-run retention |
+| `tests/test_models_and_storage.py` | Normalization / typing / file-summary helpers, delta detection (`new` / `updated` / `unchanged`), superset DOI merge, JSON mirror rewrites, per-scope harvest-run retention, the desktop packaging contract (frozen `FRONTEND_DIR` / `DATA_DIR` resolution, port fallback, startup banner, flag-free CLI default, single-instance reuse and the `instance.json` handshake, console-title fallback) and the release contract (`.ico` / `.icns` container parsing, spec icon wiring, workflow runner labels, artefact retention and `origin/main` ancestry gate) |
 | `tests/test_harvester.py` | Cross-repository funding de-duplication (one grant spelled two ways yields one badge, distinct grants survive), the `Retry-After` reader both scrapers import from `backend.scrapers`, and the JSON-mirror `last_run.id` parity with `harvest_runs` |
 | `tests/test_preview_and_api.py` | SSRF allow-list, `PREVIEW_REGISTRY` resolution, the shared byte parsers (headerless CSV, the 100-row cap boundary, stdlib `.xlsx`, `.ipynb` → Markdown, corrupt workbook), in-memory ZIP directory + member extraction (CSV, XLSX, notebook, source code, PDF, PNG, nested archives), archive notices, and live `create_server(port=0)` round-trips for every JSON endpoint |
 | `tests/test_e2e_playwright.py` | Cards, search, keyword badges and the preview modal in Chromium — including the `Table → Profile → Chart` tabs of the parsed CSV — failing on any console or page error; the fixture dates come from `date.today()` so the card is always inside the default window. Auto-skipped unless `playwright` is installed (`pip install playwright` then `playwright install chromium`) |
@@ -129,7 +139,109 @@ so the remote-inspection path is exercised byte-for-byte without contacting Zeno
 
 ---
 
-## 5. HTTP API
+## 5. Standalone Desktop App — Windows & macOS
+
+The same application ships as a **zero-install launcher**: no Python, no `pip`, no
+terminal. Download the zip for your platform (release artefact or CI run), unzip, and
+double-click.
+
+| Platform | Artefact | First launch |
+|---|---|---|
+| Windows 10/11 | `ENAC-IT4R-Harvester.exe` — one file, no installer | Double-click it. A console window opens and the dashboard opens in your default browser on the first free port (8080 → 8081 → … 8099) |
+| macOS 11+ | `ENAC-IT4R-Harvester.app` — bundle | Unzip, then **right-click → Open** the first time: Gatekeeper blocks an unsigned, unnotarised app on a plain double-click. Confirm *Open*; later launches are a normal double-click |
+
+The console window **is** the application shell: it streams the harvest and server log,
+and closing it stops the server. It also prints the URL to use if the browser does not
+come to the front:
+
+```
+ENAC-IT4R Harvester running at http://127.0.0.1:8080 — close this window to stop
+```
+
+`--no-open` (desktop build and source alike) suppresses the browser launch; `--port`
+still forces a specific port.
+
+### One instance at a time
+
+The launcher is single-instance per `data/` folder. The running server writes
+`data/instance.json` (`{"pid", "port", "url"}`) as soon as its socket is bound and removes
+it again on shutdown (Ctrl+C, closing the console, or the normal exit path). A second
+double-click therefore probes `/api/status` instead of binding another port and just
+re-opens the dashboard that is already serving:
+
+```
+ENAC-IT4R Harvester is already running at http://127.0.0.1:8080 — opened in browser.
+```
+
+No second process, no second port, no second SQLite writer. The probe accepts only a JSON
+answer carrying this application's name, so an unrelated program on port 8080 is never
+mistaken for the harvester. If `instance.json` is missing (cleaned `data/` folder, earlier
+crash, a portable copy launched from another folder) the launcher falls back to probing
+ports 8080‑8099 and finds the running dashboard anyway. `--no-open` keeps the browser
+closed when an instance is reused.
+
+On Windows the console window is also titled `ENAC-IT4R Dataset Harvester`, so the
+taskbar and Alt-Tab show the application name instead of the executable path.
+
+### Where the data lives
+
+`harvester.db` and `dataset_cache.json` must survive restarts, and an `.app` bundle is
+not a writable — nor, once Gatekeeper translocates it, readable — location. The desktop
+build therefore picks the first usable option:
+
+| Situation | `data/` used |
+|---|---|
+| A `data/` folder sits **next to the executable** (unzipped demo folder, USB stick) | that folder — *portable mode*, nothing is written to the user profile |
+| Otherwise (always the case inside a macOS `.app`) | `%USERPROFILE%\.enac-it4r-harvester\data` on Windows, `~/.enac-it4r-harvester/data` on macOS |
+
+Both files stay in that folder across restarts and application updates.
+`HARVESTER_DB` / `HARVESTER_JSON_MIRROR` still override the exact paths, and
+`python run.py` from source keeps using the repository's `data/` folder.
+
+### Shipping a pre-seeded demo
+
+```bash
+python run.py --harvest --days 30       # populate data/ with real records
+python tasks.py build --seed-data       # -> dist/ENAC-IT4R-Harvester-windows.zip
+```
+
+`--seed-data` copies `data/` next to the executable, and the Windows launcher picks it
+up automatically (portable mode), so the unzipped folder opens on a fully populated
+dashboard with **no network access at all** — ideal for a conference demo or an offline
+review. On macOS the flag is ignored: the app always writes to
+`~/.enac-it4r-harvester/data`, so copy a database there to seed it.
+
+### Building the launcher yourself
+
+```bash
+pip install -r requirements-build.txt    # pyinstaller, build-time only
+python tasks.py build                    # or: make build
+```
+
+This runs `pyinstaller --clean --noconfirm ENAC-IT4R-Harvester.spec`, producing
+`dist/ENAC-IT4R-Harvester.exe` (Windows) or `dist/ENAC-IT4R-Harvester.app` (macOS) and
+the matching `dist/ENAC-IT4R-Harvester-<os>.zip`. The spec bundles `frontend/` as data,
+lists the standard-library modules the HTTP handler and the preview parsers import
+dynamically, and keeps `console=True` so logs stay visible. `requirements.txt` still
+contains `requests` only: PyInstaller never reaches a runtime environment.
+
+The same command first generates the application icons with `tasks.generate_app_icons`:
+`build/icons/app_icon.ico` (256 / 64 / 32 / 16 px, PNG-in-ICO) and
+`build/icons/app_icon.icns` (`ic08` 256 px + `ic07` 128 px). Both are drawn by a short
+`struct` + `zlib` PNG writer in `tasks.py` — an EPFL-crimson rounded badge with a white
+data-node mark — so the build needs no Pillow, ImageMagick or conversion step. Windows
+embeds the `.ico` in the executable, macOS the `.icns` in the `.app` bundle.
+
+`.github/workflows/build-desktop.yml` runs the same tasks on `windows-2025` and
+`macos-26` — on `workflow_dispatch` and on every `v*` tag — right after
+`python tasks.py check`. Each job uploads its zip as a workflow artefact kept for 30 days.
+For a tag, the workflow first checks `git merge-base --is-ancestor HEAD origin/main`, so a
+release can only be cut from `main`; passing tags then publish both zips on the GitHub
+Release through `softprops/action-gh-release@v2`.
+
+---
+
+## 6. HTTP API
 
 | Endpoint | Purpose |
 |---|---|
@@ -143,7 +255,7 @@ so the remote-inspection path is exercised byte-for-byte without contacting Zeno
 
 ---
 
-## 6. In-browser data preview ("surcouche")
+## 7. In-browser data preview ("surcouche")
 
 Every card whose record reports files carries a **Preview Data** badge in its footer.
 It opens a modal overlay that inspects one file at a time without downloading the
@@ -210,7 +322,7 @@ SQLite.
 
 ---
 
-## 7. Persistence
+## 8. Persistence
 
 | Store | Path | Role |
 |---|---|---|
@@ -221,9 +333,13 @@ Both paths can be overridden with `HARVESTER_DB` and `HARVESTER_JSON_MIRROR`.
 Deleting `data/` resets the application to an empty state without touching configuration;
 `data/` is git-ignored, so a checkout never ships a local database or cache file.
 
+The packaged desktop app keeps the same two file names but resolves the folder itself
+(`%USERPROFILE%\.enac-it4r-harvester\data`, `~/.enac-it4r-harvester/data`, or the portable
+`data/` next to the executable) — see section 5.
+
 ---
 
-## 8. Verified upstream constraints
+## 9. Verified upstream constraints
 
 The numbers below were measured against the live APIs during Phase 1 and are enforced in
 `backend/config.py`; section 4 of `docs/TECHNICAL_ARCHITECTURE.md` explains each one.

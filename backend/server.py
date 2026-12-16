@@ -9,14 +9,18 @@ a browser refresh never triggers upstream calls.
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import mimetypes
+import os
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, List
 from urllib.parse import parse_qs, urlparse
 
+from . import config
 from .config import (
     ALL_RESOURCE_CLASSES,
     APP_NAME,
@@ -331,6 +335,43 @@ class HarvesterRequestHandler(SimpleHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 # Server lifecycle
 # ---------------------------------------------------------------------------
+def instance_path() -> Path:
+    """``data/instance.json``: handshake file of the single-instance check."""
+    return config.INSTANCE_PATH
+
+
+def write_instance_record(host: str, port: int) -> Path:
+    """Publish this process as *the* dashboard serving this machine.
+
+    Called once the socket is bound, so the recorded port is the real one even
+    with ``--port 0``. A launcher started afterwards probes ``/api/status`` and
+    re-opens this window instead of starting a twin server on the next port.
+    """
+    path = instance_path()
+    payload = {"pid": os.getpid(), "port": port, "url": f"http://{host}:{port}/"}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:  # a read-only volume must never block the server
+        logger.warning("Cannot write %s: %s", path, exc)
+    return path
+
+
+def remove_instance_record() -> None:
+    """Delete the handshake file - but only if it still belongs to this process."""
+    path = instance_path()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(payload, dict) or payload.get("pid") != os.getpid():
+        return
+    try:
+        path.unlink()
+    except OSError as exc:
+        logger.debug("Cannot remove %s: %s", path, exc)
+
+
 def create_server(
     host: str = HOST, port: int = PORT
 ) -> ThreadingHTTPServer:
@@ -345,7 +386,11 @@ def serve(host: str = HOST, port: int = PORT) -> None:
     log = get_logger()
     storage = get_storage()
     server = create_server(host, port)
-    bound_host, bound_port = server.server_address[0], server.server_address[1]
+    bound_port = server.server_address[1]
+    # A wildcard bind is not a browsable address: advertise the loopback instead.
+    bound_host = "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
+    write_instance_record(bound_host, bound_port)
+    atexit.register(remove_instance_record)
 
     log.info("%s v%s", APP_NAME, APP_VERSION)
     log.info("SQLite database: %s (%d records)", storage.db_path, storage.count())
@@ -360,4 +405,5 @@ def serve(host: str = HOST, port: int = PORT) -> None:
         log.info("Shutdown signal received - closing server")
     finally:
         server.server_close()
+        remove_instance_record()
         log.info("Server stopped")

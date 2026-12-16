@@ -3,7 +3,7 @@
 
 PYTHON ?= python
 
-.PHONY: run test check harvest clean
+.PHONY: run test check harvest clean build
 
 run:
 	$(PYTHON) run.py
@@ -18,6 +18,9 @@ check:
 
 harvest:
 	$(PYTHON) run.py --harvest --days 7 --type dataset
+
+build:
+	$(PYTHON) tasks.py build
 
 clean:
 	$(PYTHON) tasks.py clean

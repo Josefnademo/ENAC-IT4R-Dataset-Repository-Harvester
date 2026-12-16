@@ -9,19 +9,73 @@ repositories are queried anonymously.
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Project layout
 # ---------------------------------------------------------------------------
+#: Repository root: ``run.py``, ``backend/``, ``frontend/`` and ``data/``.
 BASE_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = BASE_DIR / "data"
-FRONTEND_DIR = BASE_DIR / "frontend"
+
+#: Per-user state folder of the frozen desktop build (``~/.enac-it4r-harvester``).
+USER_STATE_DIRNAME = ".enac-it4r-harvester"
+
+
+def is_frozen() -> bool:
+    """True inside a PyInstaller bundle (the double-clickable desktop build).
+
+    The bootloader sets ``sys.frozen`` before the entry point runs, so every
+    path below resolves correctly on the very first import of this module.
+    """
+    return bool(getattr(sys, "frozen", False))
+
+
+def bundle_dir() -> Path:
+    """Root of the read-only assets: ``sys._MEIPASS`` when frozen, else the repo.
+
+    A ``--onefile`` executable unpacks its bundled ``datas`` into
+    ``sys._MEIPASS`` before Python starts, so ``frontend/`` is found there.
+    """
+    if is_frozen():
+        return Path(getattr(sys, "_MEIPASS", BASE_DIR))
+    return BASE_DIR
+
+
+def frontend_dir() -> Path:
+    """``frontend/`` next to ``backend/`` (source) or inside the bundle (frozen)."""
+    return bundle_dir() / "frontend"
+
+
+def data_dir() -> Path:
+    """Writable state folder for ``harvester.db`` and ``dataset_cache.json``.
+
+    Source runs keep ``<repo>/data`` exactly as before. The desktop build first
+    honours a ``data/`` folder sitting next to the executable - that is what
+    makes a portable copy (unzipped demo folder, USB stick, pre-seeded demo
+    database) self-contained - and otherwise falls back to the per-user folder,
+    because an ``.app`` bundle and its read-only Gatekeeper-translocated copy
+    are not safe places to write.
+    """
+    if not is_frozen():
+        return BASE_DIR / "data"
+    portable = Path(sys.executable).resolve().parent / "data"
+    if portable.is_dir():
+        return portable
+    return Path.home() / USER_STATE_DIRNAME / "data"
+
+
+FRONTEND_DIR = frontend_dir()
+DATA_DIR = data_dir()
 
 DB_PATH = Path(os.environ.get("HARVESTER_DB", DATA_DIR / "harvester.db"))
 JSON_MIRROR_PATH = Path(
     os.environ.get("HARVESTER_JSON_MIRROR", DATA_DIR / "dataset_cache.json")
 )
+
+#: Handshake file of the single-instance check: written by the server once its
+#: socket is bound, deleted on shutdown, read by a launcher that starts later.
+INSTANCE_PATH = DATA_DIR / "instance.json"
 
 APP_NAME = "ENAC-IT4R Dataset & Repository Harvester"
 APP_VERSION = "1.5.0"

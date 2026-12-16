@@ -1,0 +1,9 @@
+# Build-only dependencies for the zero-install desktop launcher.
+#
+# Kept out of requirements.txt on purpose: `python run.py` and the regression
+# suite must stay installable with `requests` alone. Install this file only when
+# producing dist/ENAC-IT4R-Harvester-<os>.zip:
+#
+#     pip install -r requirements-build.txt
+#     python tasks.py build
+pyinstaller>=6.10
