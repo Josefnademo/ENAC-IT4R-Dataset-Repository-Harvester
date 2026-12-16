@@ -988,12 +988,12 @@ warning, never a startup failure.
 | Step | Command / file | Result |
 |---|---|---|
 | Dependencies | `pip install -r requirements-build.txt` (`pyinstaller>=6.10`) | build-only; `requirements.txt` stays `requests` |
-| Icons | `generate_app_icons()` at the start of `python tasks.py build` | `build/icons/app_icon.ico` (256 / 64 / 32 / 16 px) and `build/icons/app_icon.icns` (`ic08`, `ic07`) — see §11.5 |
+| Icons | `assets/icon.ico` + `assets/icon.icns` (committed) | 256 / 128 / 64 / 48 / 32 / 16 px PNG-in-ICO and `ic08` 256 px + `ic07` 128 px ICNS chunks, embedded by the spec through `_icon()` — see §11.5 |
 | Freeze | `python tasks.py build` → `pyinstaller --clean --noconfirm ENAC-IT4R-Harvester.spec` | `dist/ENAC-IT4R-Harvester.exe` (Windows) or `dist/ENAC-IT4R-Harvester.app` (macOS) |
 | Package | same command stages the artefact under `build/desktop-package/` | `dist/ENAC-IT4R-Harvester-<os>.zip`, artefact at the zip root (no nested folder) |
 | Seed | `python tasks.py build --seed-data` | copies `data/` next to the Windows executable, so `data_dir()` selects portable mode |
 | CI | `.github/workflows/build-desktop.yml` | `windows-2025` + `macos-26`, `python tasks.py check` first, both zips uploaded as artefacts kept 30 days on `workflow_dispatch` and every `v*` tag |
-| Release | same workflow, tagged runs only | `git merge-base --is-ancestor HEAD origin/main` must pass (full-history checkout), then `softprops/action-gh-release@v2` attaches both zips to the GitHub Release |
+| Release | same workflow, tagged runs only | `softprops/action-gh-release@v2` attaches both zips to the GitHub Release and generates the notes |
 
 `console=True` and the one-file layout are deliberate on both platforms: the console
 window is the only live view of the harvest log in the packaged app (the dashboard
@@ -1009,22 +1009,24 @@ launcher that fails at first click.
 
 The launcher carries the EPFL-crimson mark instead of PyInstaller's default icon: a
 rounded `#FF0000` badge holding a white data-node mark — a 3×3 grid of rounded cells
-whose centre is a bigger circular node. `tasks.py` draws it from scratch with `struct`
-and `zlib` only, so `requirements-build.txt` stays PyInstaller-only:
+whose centre is a bigger circular node. The artwork is **committed**, so `tasks.py` stays
+pure task execution and `requirements-build.txt` stays PyInstaller-only:
 
-| Piece | Function | Detail |
+| File | Container | Detail |
 |---|---|---|
-| Raster | `_render_icon(size)` | each pixel averages 3×3 sub-samples (2×2 above 64 px), so the rounded outline and the cells stay anti-aliased at every size; alpha carries the badge silhouette |
-| Mark | `_mark_shapes(size)` | three columns from 32 px up; two columns on the 16 px favicon, where a 3×3 grid would blur into one blob |
-| PNG | `_png(size, rows)` | `IHDR` (8-bit RGBA, colour type 6) + a single deflated `IDAT` + `IEND`, filter type 0 per scanline |
-| `.ico` | `_ico(images)` | `ICONDIR` (`00 00 01 00`) + one 16-byte `ICONDIRENTRY` per size (256 / 64 / 32 / 16); a width/height byte of `0` encodes 256, and the payload is PNG-compressed (Vista+ format) |
-| `.icns` | `_icns(chunks)` | `icns` magic + total file length, then the `ic08` (256 px) and `ic07` (128 px) chunks, each length-prefixed |
+| `assets/icon.ico` | PNG-in-ICO | `ICONDIR` (`00 00 01 00`) + one 16-byte `ICONDIRENTRY` per size — 256 / 128 / 64 / 48 / 32 / 16. A width/height byte of `0` encodes 256 and every payload is PNG-compressed (Vista+ format). 48 px is mandatory: Explorer's large-icon view requests exactly that size and quietly falls back to the default icon without it |
+| `assets/icon.icns` | Apple ICNS | `icns` magic + total file length, then the `ic08` (256 px) and `ic07` (128 px) chunks, each length-prefixed and holding one PNG |
 
-`ENAC-IT4R-Harvester.spec` reads them through `_icon()`, which returns `None` when a file
-is absent, so the recipe still runs if the freeze step is invoked on its own:
-`EXE(..., icon=build/icons/app_icon.ico)` on Windows and
-`BUNDLE(..., icon=build/icons/app_icon.icns)` on macOS. `ICON_DIR` lives under the
-git-ignored `build/` tree, so nothing binary is committed and the icons are regenerated
-on every build; `tests/test_models_and_storage.py` parses both containers (magic,
-declared length, entry count, offsets, chunk tags) to keep the generator valid.
+The badge stays legible at every size: the outlines and cells were anti-aliased by
+averaging 3×3 sub-samples per pixel while the 16 px entry switches to a two-column mark,
+where a 3×3 grid would blur into a single blob.
+
+`ENAC-IT4R-Harvester.spec` reads the two paths through `_icon()`, which returns `None`
+when an asset is missing, so the recipe still runs if the freeze step is invoked on its
+own: `EXE(..., icon=assets/icon.ico)` on Windows and
+`BUNDLE(..., icon=assets/icon.icns)` on macOS. Because the files are tracked, neither the
+local build nor CI needs an image toolchain, and
+`tests/test_models_and_storage.py` parses both containers (magic, declared length, entry
+count and offsets, chunk tags, presence of the 48 px entry) so a careless re-export
+cannot silently break the launcher icon.
 

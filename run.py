@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import http.client
+import importlib.util
 import json
 import os
 import socket
@@ -259,9 +260,7 @@ def main(argv: list = None) -> int:
     logger = configure_logging()
     set_console_title()
 
-    try:
-        import requests  # noqa: F401 - fail fast with a helpful message
-    except ImportError:
+    if importlib.util.find_spec("requests") is None:
         print(
             "Missing dependency 'requests'. Install the requirements first:\n"
             "    pip install -r requirements.txt",

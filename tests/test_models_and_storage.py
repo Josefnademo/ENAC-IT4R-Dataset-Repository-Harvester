@@ -3,8 +3,8 @@
 The launcher class covers the packaging contract: frozen-mode path resolution,
 the port fallback that lets the double-clickable desktop build start on a busy
 machine, and the single-instance handshake that re-opens a running dashboard
-instead of starting a twin server. The last class checks the branded icon
-generator and the release workflow.
+instead of starting a twin server. The last class checks the committed
+``assets/`` icons, the PyInstaller wiring and the release workflow.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ from run import (
     set_console_title,
 )
 
-#: ``\\x89PNG`` signature shared by every image the icon generator embeds.
+#: ``\\x89PNG`` signature of every image embedded in ``assets/icon.*``.
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
@@ -598,27 +598,23 @@ class DesktopLauncherTestCase(unittest.TestCase):
 
 
 class DesktopPackagingTestCase(unittest.TestCase):
-    """Branded icon generator, PyInstaller wiring and the release workflow."""
+    """Committed icon assets, PyInstaller wiring and the release workflow."""
 
-    def test_icon_generator_writes_a_valid_ico(self) -> None:
-        """PNG-in-ICO with the four launcher sizes, every offset in bounds."""
-        with tempfile.TemporaryDirectory() as tmp:
-            with contextlib.redirect_stdout(io.StringIO()):
-                ico_path, _ = build_tasks.generate_app_icons(Path(tmp))
-            self.assertEqual(ico_path.name, "app_icon.ico")
-            data = ico_path.read_bytes()
+    def test_icon_ico_carries_every_windows_size(self) -> None:
+        """PNG-in-ICO with all six standard sizes, 48 px included, offsets in bounds."""
+        data = (config.BASE_DIR / "assets" / "icon.ico").read_bytes()
 
         self.assertTrue(data.startswith(b"\x00\x00\x01\x00"))
         count = struct.unpack("<H", data[4:6])[0]
-        self.assertEqual(count, len(build_tasks.ICO_SIZES))
+        self.assertEqual(count, 6)
 
+        sizes = []
         entries_end = 6 + 16 * count
         for index in range(count):
             entry = struct.unpack("<BBBBHHII", data[6 + 16 * index : 22 + 16 * index])
             width, height, _colours, _reserved, planes, depth, length, offset = entry
-            size = build_tasks.ICO_SIZES[index]
-            self.assertEqual(width or 256, size)
-            self.assertEqual(height or 256, size)
+            sizes.append(width or 256)
+            self.assertEqual(height or 256, sizes[-1])
             self.assertEqual(planes, 1)
             self.assertEqual(depth, 32)
             self.assertGreater(length, 0)
@@ -626,13 +622,14 @@ class DesktopPackagingTestCase(unittest.TestCase):
             self.assertLessEqual(offset + length, len(data))
             self.assertEqual(data[offset : offset + 8], PNG_SIGNATURE)
 
-    def test_icon_generator_writes_a_valid_icns(self) -> None:
+        self.assertEqual(sizes, [256, 128, 64, 48, 32, 16])
+        # Explorer's large-icon view asks for 48 px and would otherwise fall back
+        # to the default PyInstaller icon.
+        self.assertIn(48, sizes)
+
+    def test_icon_icns_carries_256_and_128_chunks(self) -> None:
         """Apple container: ``icns`` magic, exact length, ic08 + ic07 PNG chunks."""
-        with tempfile.TemporaryDirectory() as tmp:
-            with contextlib.redirect_stdout(io.StringIO()):
-                _, icns_path = build_tasks.generate_app_icons(Path(tmp))
-            self.assertEqual(icns_path.name, "app_icon.icns")
-            data = icns_path.read_bytes()
+        data = (config.BASE_DIR / "assets" / "icon.icns").read_bytes()
 
         self.assertTrue(data.startswith(b"icns"))
         self.assertEqual(struct.unpack(">I", data[4:8])[0], len(data))
@@ -649,20 +646,25 @@ class DesktopPackagingTestCase(unittest.TestCase):
             offset += length
 
         self.assertEqual(offset, len(data))
-        self.assertEqual(
-            tags, [tag.encode("ascii") for tag, _ in build_tasks.ICNS_CHUNKS]
-        )
+        self.assertEqual(tags, [b"ic08", b"ic07"])
 
-    def test_spec_embeds_the_generated_icons(self) -> None:
-        """The PyInstaller recipe reads exactly the files the build task writes."""
-        spec = (config.BASE_DIR / "ENAC-IT4R-Harvester.spec").read_text(
-            encoding="utf-8"
-        )
-        self.assertIn('"build" / "icons" / "app_icon.ico"', spec)
-        self.assertIn('"build" / "icons" / "app_icon.icns"', spec)
+    def test_spec_embeds_the_committed_icons(self) -> None:
+        """The PyInstaller recipe points at the files checked into ``assets/``."""
+        root = config.BASE_DIR
+        self.assertTrue((root / "assets" / "icon.ico").is_file())
+        self.assertTrue((root / "assets" / "icon.icns").is_file())
+
+        spec = (root / "ENAC-IT4R-Harvester.spec").read_text(encoding="utf-8")
+        self.assertIn('"assets" / "icon.ico"', spec)
+        self.assertIn('"assets" / "icon.icns"', spec)
         self.assertIn("icon=_icon(ICON_ICO)", spec)
         self.assertIn("icon=_icon(ICON_ICNS)", spec)
-        self.assertIn("generate_app_icons", spec)
+
+    def test_build_task_keeps_no_icon_generator(self) -> None:
+        """The artwork is committed, so ``tasks.py`` stays task execution only."""
+        for name in ("generate_app_icons", "_render_icon", "_ico", "_icns", "ICON_DIR"):
+            with self.subTest(name=name):
+                self.assertFalse(hasattr(build_tasks, name))
 
     def test_release_workflow_matches_the_documented_pipeline(self) -> None:
         """Runner labels, artefact retention and GitHub Release."""

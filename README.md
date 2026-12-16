@@ -31,8 +31,9 @@ through their public APIs, anonymously, within their published rate limits.
 ```
 .
 ├─ run.py                          CLI entry point (dashboard with single-instance handshake, or headless harvest)
-├─ tasks.py                        task runner (run / test / check / harvest / build / clean) + stdlib icon generator
+├─ tasks.py                        task runner (run / test / check / harvest / build / clean)
 ├─ ENAC-IT4R-Harvester.spec        PyInstaller recipe for the desktop launcher (.exe / .app)
+├─ assets/                         icon.ico (256/128/64/48/32/16 px) + icon.icns, embedded by the spec
 ├─ Makefile                        same targets for shells that have make
 ├─ requirements.txt                requests only
 ├─ requirements-build.txt          pyinstaller only (build-time, never a runtime dependency)
@@ -126,7 +127,7 @@ python -m unittest discover -s tests -v
 
 | Module | Covers |
 |---|---|
-| `tests/test_models_and_storage.py` | Normalization / typing / file-summary helpers, delta detection (`new` / `updated` / `unchanged`), superset DOI merge, JSON mirror rewrites, per-scope harvest-run retention, the desktop packaging contract (frozen `FRONTEND_DIR` / `DATA_DIR` resolution, port fallback, startup banner, flag-free CLI default, single-instance reuse and the `instance.json` handshake, console-title fallback) and the release contract (`.ico` / `.icns` container parsing, spec icon wiring, workflow runner labels, artefact retention and `origin/main` ancestry gate) |
+| `tests/test_models_and_storage.py` | Normalization / typing / file-summary helpers, delta detection (`new` / `updated` / `unchanged`), superset DOI merge, JSON mirror rewrites, per-scope harvest-run retention, the desktop packaging contract (frozen `FRONTEND_DIR` / `DATA_DIR` resolution, port fallback, startup banner, flag-free CLI default, single-instance reuse and the `instance.json` handshake, console-title fallback) and the release contract (committed `assets/icon.ico` / `icon.icns` container parsing — 48 px entry included, spec icon wiring, workflow runner labels, artefact retention and GitHub Release publishing) |
 | `tests/test_harvester.py` | Cross-repository funding de-duplication (one grant spelled two ways yields one badge, distinct grants survive), the `Retry-After` reader both scrapers import from `backend.scrapers`, and the JSON-mirror `last_run.id` parity with `harvest_runs` |
 | `tests/test_preview_and_api.py` | SSRF allow-list, `PREVIEW_REGISTRY` resolution, the shared byte parsers (headerless CSV, the 100-row cap boundary, stdlib `.xlsx`, `.ipynb` → Markdown, corrupt workbook), in-memory ZIP directory + member extraction (CSV, XLSX, notebook, source code, PDF, PNG, nested archives), archive notices, and live `create_server(port=0)` round-trips for every JSON endpoint |
 | `tests/test_e2e_playwright.py` | Cards, search, keyword badges and the preview modal in Chromium — including the `Table → Profile → Chart` tabs of the parsed CSV — failing on any console or page error; the fixture dates come from `date.today()` so the card is always inside the default window. Auto-skipped unless `playwright` is installed (`pip install playwright` then `playwright install chromium`) |
@@ -225,19 +226,18 @@ lists the standard-library modules the HTTP handler and the preview parsers impo
 dynamically, and keeps `console=True` so logs stay visible. `requirements.txt` still
 contains `requests` only: PyInstaller never reaches a runtime environment.
 
-The same command first generates the application icons with `tasks.generate_app_icons`:
-`build/icons/app_icon.ico` (256 / 64 / 32 / 16 px, PNG-in-ICO) and
-`build/icons/app_icon.icns` (`ic08` 256 px + `ic07` 128 px). Both are drawn by a short
-`struct` + `zlib` PNG writer in `tasks.py` — an EPFL-crimson rounded badge with a white
-data-node mark — so the build needs no Pillow, ImageMagick or conversion step. Windows
+The icons are committed artwork rather than generated at build time: `assets/icon.ico`
+(256 / 128 / 64 / 48 / 32 / 16 px, PNG-in-ICO — 48 px included so Explorer's large-icon
+view keeps the badge instead of the default PyInstaller icon) and `assets/icon.icns`
+(`ic08` 256 px + `ic07` 128 px). Both show an EPFL-crimson rounded badge with a white
+data-node mark, so the build needs no Pillow, ImageMagick or conversion step. Windows
 embeds the `.ico` in the executable, macOS the `.icns` in the `.app` bundle.
 
 `.github/workflows/build-desktop.yml` runs the same tasks on `windows-2025` and
 `macos-26` — on `workflow_dispatch` and on every `v*` tag — right after
-`python tasks.py check`. Each job uploads its zip as a workflow artefact kept for 30 days.
-For a tag, the workflow first checks `git merge-base --is-ancestor HEAD origin/main`, so a
-release can only be cut from `main`; passing tags then publish both zips on the GitHub
-Release through `softprops/action-gh-release@v2`.
+`python tasks.py check`. Each job uploads its zip as a workflow artefact kept for 30 days,
+and tagged runs publish both zips on the GitHub Release through
+`softprops/action-gh-release@v2`.
 
 ---
 
