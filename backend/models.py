@@ -304,14 +304,21 @@ def human_size(num_bytes: Optional[int]) -> str:
     return f"{size:.1f} TB"
 
 
+#: Data-archive suffixes made of two dots. ``run.tar.gz`` must resolve to
+#: ``.tar.gz`` and not to ``.gz``, otherwise the preview registry would route the
+#: whole TAR archive to the single-file handlers of its compression layer.
+COMPOUND_EXTENSIONS = (".tar.gz", ".tar.bz2", ".tar.xz")
+
+
 def file_extension(key: Any) -> str:
-    """Lowercase extension of a file key, including ``.tar.gz`` when present."""
+    """Lowercase extension of a file key, compound data archives included."""
     text = str(key or "").strip()
     if not text:
         return ""
     lower = text.casefold()
-    if lower.endswith(".tar.gz"):
-        return ".tar.gz"
+    for compound in COMPOUND_EXTENSIONS:
+        if lower.endswith(compound) and len(lower) > len(compound):
+            return compound
     suffix = PurePosixPath(lower).suffix
     return suffix if suffix and len(suffix) <= 12 else ""
 

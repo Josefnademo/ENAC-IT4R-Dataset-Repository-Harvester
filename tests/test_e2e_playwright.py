@@ -27,8 +27,10 @@ except ImportError:  # pragma: no cover - exercised whenever Playwright is absen
 CSV_URL = "https://zenodo.org/api/records/1/files/a.csv"
 CSV_PAYLOAD = b"name,value\nalpha,1\nbeta,2\n"
 
-#: Chromium reports the missing favicon as a console error; the dashboard ships none.
-IGNORED_CONSOLE_ERRORS = ("favicon.ico",)
+#: The dashboard serves both an inline SVG icon and ``GET /favicon.ico``, so the
+#: tab icon must never surface as a console error; the hook stays in place for
+#: any future host-specific noise.
+IGNORED_CONSOLE_ERRORS = ()
 
 
 def _record() -> HarvestRecord:

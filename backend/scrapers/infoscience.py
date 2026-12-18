@@ -30,7 +30,6 @@ from ..config import (
     INFOSCIENCE_CONFIGURATION,
     INFOSCIENCE_DELAY_SECONDS,
     INFOSCIENCE_FIRST_PAGE,
-    INFOSCIENCE_MAX_PAGES,
     INFOSCIENCE_PAGE_SIZE,
     INFOSCIENCE_SEARCH_URL,
     INFOSCIENCE_SORT,
@@ -354,9 +353,13 @@ def fetch_infoscience_records(
     resource_filter: str = "dataset",
     max_pages: Optional[int] = None,
 ) -> FetchResult:
-    """Harvest EPFL Infoscience for one date window and type filter."""
+    """Harvest EPFL Infoscience for one date window and type filter.
+
+    Pagination has no page ceiling: it walks ``page`` until DSpace reports the
+    last page (``totalPages``) or answers an empty page, so an ``All Time``
+    window is harvested completely. ``max_pages`` is only a diagnostic override.
+    """
     query = build_query(date_from, date_to, resource_filter)
-    page_limit = max_pages or INFOSCIENCE_MAX_PAGES
     result = FetchResult(source=SOURCE_KEY)
     logger.info(
         "Infoscience: start (window %s -> %s, configuration=%s, query=%s, "
@@ -369,17 +372,16 @@ def fetch_infoscience_records(
         INFOSCIENCE_SORT,
     )
     logger.info(
-        "Infoscience: CloudFront guard armed - %.1fs between pages, max %d "
-        "page(s), fail-fast on the first HTTP 429",
+        "Infoscience: CloudFront guard armed - %.1fs between pages, no page cap, "
+        "fail-fast on the first HTTP 429",
         INFOSCIENCE_DELAY_SECONDS,
-        page_limit,
     )
 
     try:
         with requests.Session() as session:
             session.headers.update(REQUEST_HEADERS)
             page = INFOSCIENCE_FIRST_PAGE
-            while page < page_limit:
+            while max_pages is None or page < max_pages:
                 params = {
                     "query": query,
                     "configuration": INFOSCIENCE_CONFIGURATION,

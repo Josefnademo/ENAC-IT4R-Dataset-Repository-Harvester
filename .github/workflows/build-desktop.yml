@@ -1,0 +1,73 @@
+# Builds zero-install launchers for GitHub Releases:
+#   dist/ENAC-IT4R-Harvester-windows.zip  -> ENAC-IT4R-Harvester.exe (one file)
+#   dist/ENAC-IT4R-Harvester-macos.zip    -> ENAC-IT4R-Harvester.app (bundle)
+# Runs the QA gate before packaging so a broken build never ships.
+
+name: Build Desktop App
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            artifact: ENAC-IT4R-Harvester-windows.zip
+          - os: macos-26
+            artifact: ENAC-IT4R-Harvester-macos.zip
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-build.txt
+
+      - name: Install Node.js (the QA gate syntax-checks the frontend)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -r requirements-build.txt
+
+      - name: QA gate (compile, node --check, full test suite)
+        run: python tasks.py check
+
+      - name: Build the desktop app
+        run: python tasks.py build
+
+      - name: Upload the packaged launcher (30 days artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/${{ matrix.artifact }}
+          generate_release_notes: true

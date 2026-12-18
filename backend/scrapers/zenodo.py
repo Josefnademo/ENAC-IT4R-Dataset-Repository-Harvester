@@ -4,7 +4,10 @@ Verified protocol rules (see docs/TECHNICAL_ARCHITECTURE.md section 4):
   * pagination is 1-indexed (``page=0`` -> HTTP 400);
   * anonymous page size is capped at 25 (``size>25`` -> HTTP 400);
   * Lucene syntax in ``q=`` and ``sort=newest``;
-  * 30 requests / 60 s, advertised through ``X-RateLimit-Remaining``.
+  * 30 requests / 60 s, advertised through ``X-RateLimit-Remaining``;
+  * ``page * size`` may not exceed 10 000, so a wider date window is split.
+
+Pagination itself is unbounded: it follows ``links.next`` to the last page.
 """
 
 from __future__ import annotations
@@ -12,7 +15,8 @@ from __future__ import annotations
 import logging
 import re
 import time
-from typing import Any, Dict, List, Optional
+from datetime import date, timedelta
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
@@ -23,10 +27,12 @@ from ..config import (
     ZENODO_COMMUNITY_RECORDS_URL,
     ZENODO_DELAY_SECONDS,
     ZENODO_FIRST_PAGE,
-    ZENODO_MAX_PAGES,
+    ZENODO_HIT_WINDOW,
+    ZENODO_MAX_SPLIT_DEPTH,
     ZENODO_PAGE_SIZE,
     ZENODO_RATE_LIMIT_FLOOR,
     ZENODO_RATE_LIMIT_PAUSE,
+    ZENODO_RATE_LIMIT_RETRIES,
     ZENODO_SORT,
 )
 from ..models import (
@@ -305,23 +311,237 @@ def _rate_limit_remaining(response: requests.Response) -> Optional[int]:
 
 
 # ---------------------------------------------------------------------------
+# Pagination
+# ---------------------------------------------------------------------------
+class _PageError(Exception):
+    """One page could not be read; the window stops but keeps what it got."""
+
+    def __init__(self, status: str, message: str, retry_after: int = 0) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.retry_after = retry_after
+
+
+def _int_or_zero(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _fetch_page(
+    session: requests.Session, query: str, page: int
+) -> Tuple[Dict[str, Any], Optional[int]]:
+    """Read one page of the queue, waiting out HTTP 429 before retrying it.
+
+    Zenodo throttles at 30 requests / 60 s and advertises the delay in
+    ``Retry-After``. Sleeping exactly that long and retrying the *same* page
+    keeps the cursor: stopping there, as a fail-fast would, silently drops every
+    record behind it — which is precisely what an ``All Time`` harvest cannot
+    afford.
+    """
+    attempts = 0
+    while True:
+        params = {
+            "q": query,
+            "size": ZENODO_PAGE_SIZE,
+            "sort": ZENODO_SORT,
+            "page": page,
+        }
+        try:
+            response = session.get(
+                ZENODO_COMMUNITY_RECORDS_URL,
+                params=params,
+                timeout=REQUEST_TIMEOUT,
+            )
+        except requests.RequestException as exc:
+            raise _PageError(
+                STATUS_ERROR, f"transport error on page {page}: {exc}"
+            ) from exc
+
+        remaining = _rate_limit_remaining(response)
+
+        if response.status_code == 429:
+            retry_after = _retry_after(response)
+            if attempts >= ZENODO_RATE_LIMIT_RETRIES:
+                raise _PageError(
+                    STATUS_RATE_LIMITED,
+                    f"HTTP 429 rate limit (Retry-After={retry_after}s) "
+                    f"on page {page} after {attempts} retry(ies)",
+                    retry_after,
+                )
+            wait = max(float(retry_after), ZENODO_DELAY_SECONDS)
+            logger.warning(
+                "Zenodo: HTTP 429 on page %d - honouring Retry-After, "
+                "waiting %.0fs (retry %d/%d)",
+                page,
+                wait,
+                attempts + 1,
+                ZENODO_RATE_LIMIT_RETRIES,
+            )
+            time.sleep(wait)
+            attempts += 1
+            continue
+
+        if response.status_code >= 400:
+            raise _PageError(
+                STATUS_ERROR,
+                f"HTTP {response.status_code} on page {page}: "
+                f"{response.text[:180]}",
+            )
+
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise _PageError(
+                STATUS_ERROR, f"invalid JSON on page {page}: {exc}"
+            ) from exc
+        if not isinstance(payload, dict):
+            raise _PageError(STATUS_ERROR, f"unexpected payload on page {page}")
+        return payload, remaining
+
+
+# ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
+def _split_window(
+    date_from: str, date_to: str
+) -> Optional[Tuple[Tuple[str, str], ...]]:
+    """Bisect a date window, later half first so ``newest`` order is preserved.
+
+    ``None`` means the window is already a single day and cannot be narrowed
+    any further.
+    """
+    try:
+        start = date.fromisoformat(date_from)
+        end = date.fromisoformat(date_to)
+    except (TypeError, ValueError):
+        return None
+    if end <= start:
+        return None
+    middle = start + timedelta(days=(end - start).days // 2)
+    later = ((middle + timedelta(days=1)).isoformat(), end.isoformat())
+    earlier = (start.isoformat(), middle.isoformat())
+    return (later, earlier)
+
+
+def _harvest_window(
+    session: requests.Session,
+    date_from: str,
+    date_to: str,
+    resource_filter: str,
+    max_pages: Optional[int],
+    result: FetchResult,
+    depth: int,
+) -> None:
+    """Paginate one date window to its last page, splitting it when too wide.
+
+    ``max_pages`` is only a diagnostic override (tests, manual runs): the harvest
+    itself passes ``None`` and therefore walks the whole queue until the API stops
+    advertising a next page.
+    """
+    query = build_query(date_from, date_to, resource_filter)
+    page = ZENODO_FIRST_PAGE
+    window_pages = 0
+    leaf_total = 0
+
+    try:
+        while max_pages is None or window_pages < max_pages:
+            payload, remaining = _fetch_page(session, query, page)
+
+            hits_block = payload.get("hits") or {}
+            raw_hits = hits_block.get("hits") or []
+            hits = [hit for hit in raw_hits if isinstance(hit, dict)]
+            window_total = _int_or_zero(hits_block.get("total"))
+
+            if window_pages == 0 and window_total > ZENODO_HIT_WINDOW:
+                halves = _split_window(date_from, date_to)
+                if halves and depth < ZENODO_MAX_SPLIT_DEPTH:
+                    logger.info(
+                        "Zenodo: window %s -> %s holds %d hits, beyond the "
+                        "%d-hit API window - splitting by date",
+                        date_from,
+                        date_to,
+                        window_total,
+                        ZENODO_HIT_WINDOW,
+                    )
+                    for sub_from, sub_to in halves:
+                        _harvest_window(
+                            session,
+                            sub_from,
+                            sub_to,
+                            resource_filter,
+                            max_pages,
+                            result,
+                            depth + 1,
+                        )
+                    return
+                logger.warning(
+                    "Zenodo: window %s -> %s holds %d hits and cannot be split "
+                    "further - the API only exposes the first %d",
+                    date_from,
+                    date_to,
+                    window_total,
+                    ZENODO_HIT_WINDOW,
+                )
+
+            leaf_total = window_total
+            for hit in hits:
+                result.records.append(_record_from_hit(hit))
+            window_pages += 1
+            result.pages_fetched += 1
+            logger.info(
+                "Zenodo: %s -> %s page %d -> %d records (window total: %d, "
+                "rate-limit remaining: %s)",
+                date_from,
+                date_to,
+                page,
+                len(hits),
+                window_total,
+                remaining if remaining is not None else "n/a",
+            )
+
+            if not (payload.get("links") or {}).get("next") or not hits:
+                break
+            if window_total and window_pages * ZENODO_PAGE_SIZE >= window_total:
+                break
+
+            if remaining is not None and remaining <= ZENODO_RATE_LIMIT_FLOOR:
+                logger.warning(
+                    "Zenodo: only %d requests left in the 60 s window - "
+                    "pausing %.0fs",
+                    remaining,
+                    ZENODO_RATE_LIMIT_PAUSE,
+                )
+                time.sleep(ZENODO_RATE_LIMIT_PAUSE)
+            else:
+                time.sleep(ZENODO_DELAY_SECONDS)
+
+            page += 1
+    finally:
+        result.total_available += leaf_total
+
+
 def fetch_zenodo_records(
     date_from: str,
     date_to: str,
     resource_filter: str = "dataset",
     max_pages: Optional[int] = None,
 ) -> FetchResult:
-    """Harvest the EPFL Zenodo community for one date window and type filter."""
-    query = build_query(date_from, date_to, resource_filter)
-    page_limit = max_pages or ZENODO_MAX_PAGES
+    """Harvest the EPFL Zenodo community for one date window and type filter.
+
+    Pagination has no page ceiling: it walks the queue until the API reports no
+    next page. Windows holding more than :data:`ZENODO_HIT_WINDOW` hits are split
+    by date instead of being truncated, and a 429 is waited out through
+    ``Retry-After`` instead of ending the harvest early.
+    """
     result = FetchResult(source=SOURCE_KEY)
     logger.info(
         "Zenodo: start (window %s -> %s, q=%s, size=%d, sort=%s)",
         date_from,
         date_to,
-        query,
+        build_query(date_from, date_to, resource_filter),
         ZENODO_PAGE_SIZE,
         ZENODO_SORT,
     )
@@ -329,100 +549,18 @@ def fetch_zenodo_records(
     try:
         with requests.Session() as session:
             session.headers.update(REQUEST_HEADERS)
-            page = ZENODO_FIRST_PAGE
-            while page <= page_limit:
-                params = {
-                    "q": query,
-                    "size": ZENODO_PAGE_SIZE,
-                    "sort": ZENODO_SORT,
-                    "page": page,
-                }
-                try:
-                    response = session.get(
-                        ZENODO_COMMUNITY_RECORDS_URL,
-                        params=params,
-                        timeout=REQUEST_TIMEOUT,
-                    )
-                except requests.RequestException as exc:
-                    result.status = STATUS_ERROR
-                    result.message = f"transport error on page {page}: {exc}"
-                    logger.error("Zenodo: %s", result.message)
-                    break
-
-                remaining = _rate_limit_remaining(response)
-
-                if response.status_code == 429:
-                    retry_after = _retry_after(response)
-                    result.status = STATUS_RATE_LIMITED
-                    result.retry_after = retry_after
-                    result.message = (
-                        f"HTTP 429 rate limit (Retry-After={retry_after}s) on page {page}"
-                    )
-                    logger.warning("Zenodo: %s - pagination stopped", result.message)
-                    break
-
-                if response.status_code >= 400:
-                    result.status = STATUS_ERROR
-                    result.message = (
-                        f"HTTP {response.status_code} on page {page}: "
-                        f"{response.text[:180]}"
-                    )
-                    logger.error("Zenodo: %s", result.message)
-                    break
-
-                try:
-                    payload = response.json()
-                except ValueError as exc:
-                    result.status = STATUS_ERROR
-                    result.message = f"invalid JSON on page {page}: {exc}"
-                    logger.error("Zenodo: %s", result.message)
-                    break
-
-                hits_block = payload.get("hits") or {}
-                hits = hits_block.get("hits") or []
-                try:
-                    result.total_available = int(hits_block.get("total") or 0)
-                except (TypeError, ValueError):
-                    result.total_available = 0
-
-                parsed = 0
-                for hit in hits:
-                    if not isinstance(hit, dict):
-                        continue
-                    result.records.append(_record_from_hit(hit))
-                    parsed += 1
-
-                result.pages_fetched += 1
-                logger.info(
-                    "Zenodo: page %d -> %d records (community total: %d, "
-                    "rate-limit remaining: %s)",
-                    page,
-                    parsed,
-                    result.total_available,
-                    remaining if remaining is not None else "n/a",
-                )
-
-                has_next = bool((payload.get("links") or {}).get("next"))
-                if not has_next or not hits or parsed == 0:
-                    break
-                if (
-                    result.total_available
-                    and result.pages_fetched * ZENODO_PAGE_SIZE >= result.total_available
-                ):
-                    break
-
-                if remaining is not None and remaining <= ZENODO_RATE_LIMIT_FLOOR:
-                    logger.warning(
-                        "Zenodo: only %d requests left in the 60 s window - "
-                        "pausing %.0fs",
-                        remaining,
-                        ZENODO_RATE_LIMIT_PAUSE,
-                    )
-                    time.sleep(ZENODO_RATE_LIMIT_PAUSE)
-                else:
-                    time.sleep(ZENODO_DELAY_SECONDS)
-
-                page += 1
+            _harvest_window(
+                session, date_from, date_to, resource_filter, max_pages, result, 0
+            )
+    except _PageError as exc:
+        result.status = exc.status
+        result.message = exc.message
+        result.retry_after = exc.retry_after
+        logger.warning(
+            "Zenodo: %s - pagination stopped, %d record(s) kept",
+            exc.message,
+            result.found,
+        )
     except Exception as exc:  # pragma: no cover - last-resort isolation
         result.status = STATUS_ERROR
         result.message = f"unexpected error: {exc}"

@@ -9,14 +9,18 @@ a browser refresh never triggers upstream calls.
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import mimetypes
+import os
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Dict, List
 from urllib.parse import parse_qs, urlparse
 
+from . import config
 from .config import (
     ALL_RESOURCE_CLASSES,
     APP_NAME,
@@ -86,7 +90,7 @@ class HarvesterRequestHandler(SimpleHTTPRequestHandler):
         logger.debug("%s - %s", self.address_string(), fmt % args)
 
     # -- routing ----------------------------------------------------------
-    def do_GET(self) -> None:  # noqa: N802 - http.server API
+    def _handle_get(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -96,14 +100,20 @@ class HarvesterRequestHandler(SimpleHTTPRequestHandler):
             return
         self._serve_static(path)
 
-    def do_HEAD(self) -> None:  # noqa: N802 - http.server API
-        self.do_GET()
+    def _handle_head(self) -> None:
+        self._handle_get()
 
-    def do_POST(self) -> None:  # noqa: N802 - http.server API
+    def _handle_post(self) -> None:
         self._send_json(
             {"error": "method not allowed", "hint": "use GET /api/harvest"},
             HTTPStatus.METHOD_NOT_ALLOWED,
         )
+
+    #: ``http.server`` dispatches on these exact attribute names, so the verb
+    #: methods are bound here instead of being spelled ``do_GET`` in a ``def``.
+    do_GET = _handle_get
+    do_HEAD = _handle_head
+    do_POST = _handle_post
 
     # -- helpers ----------------------------------------------------------
     def _send_bytes(
@@ -129,7 +139,7 @@ class HarvesterRequestHandler(SimpleHTTPRequestHandler):
         if path in ("", "/"):
             relative = "index.html"
         elif path == "/favicon.ico":
-            self._send_bytes(b"", "image/x-icon", HTTPStatus.NO_CONTENT)
+            self._serve_favicon()
             return
         else:
             relative = path.lstrip("/")
@@ -159,6 +169,23 @@ class HarvesterRequestHandler(SimpleHTTPRequestHandler):
             self._send_json({"error": "cannot read asset"}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
         self._send_bytes(body, content_type)
+
+    def _serve_favicon(self) -> None:
+        """Branded tab icon: ``assets/icon.ico`` ships next to ``frontend/``.
+
+        The file lives outside ``frontend/`` so the very same multi-size ICO that
+        Windows embeds in the executable also feeds the browser tab; serving it
+        (instead of answering ``204``) keeps the console free of 404 noise while
+        browsers without SVG favicon support still get the crimson badge.
+        """
+        icon = config.bundle_dir() / "assets" / "icon.ico"
+        try:
+            body = icon.read_bytes()
+        except OSError as exc:
+            logger.warning("Favicon unavailable (%s): %s", icon, exc)
+            self._send_bytes(b"", "image/x-icon", HTTPStatus.NO_CONTENT)
+            return
+        self._send_bytes(body, "image/x-icon")
 
     # -- API --------------------------------------------------------------
     def _handle_api(self, path: str, query: Dict[str, List[str]]) -> None:
@@ -331,6 +358,43 @@ class HarvesterRequestHandler(SimpleHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 # Server lifecycle
 # ---------------------------------------------------------------------------
+def instance_path() -> Path:
+    """``data/instance.json``: handshake file of the single-instance check."""
+    return config.INSTANCE_PATH
+
+
+def write_instance_record(host: str, port: int) -> Path:
+    """Publish this process as *the* dashboard serving this machine.
+
+    Called once the socket is bound, so the recorded port is the real one even
+    with ``--port 0``. A launcher started afterwards probes ``/api/status`` and
+    re-opens this window instead of starting a twin server on the next port.
+    """
+    path = instance_path()
+    payload = {"pid": os.getpid(), "port": port, "url": f"http://{host}:{port}/"}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:  # a read-only volume must never block the server
+        logger.warning("Cannot write %s: %s", path, exc)
+    return path
+
+
+def remove_instance_record() -> None:
+    """Delete the handshake file - but only if it still belongs to this process."""
+    path = instance_path()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(payload, dict) or payload.get("pid") != os.getpid():
+        return
+    try:
+        path.unlink()
+    except OSError as exc:
+        logger.debug("Cannot remove %s: %s", path, exc)
+
+
 def create_server(
     host: str = HOST, port: int = PORT
 ) -> ThreadingHTTPServer:
@@ -345,7 +409,11 @@ def serve(host: str = HOST, port: int = PORT) -> None:
     log = get_logger()
     storage = get_storage()
     server = create_server(host, port)
-    bound_host, bound_port = server.server_address[0], server.server_address[1]
+    bound_port = server.server_address[1]
+    # A wildcard bind is not a browsable address: advertise the loopback instead.
+    bound_host = "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
+    write_instance_record(bound_host, bound_port)
+    atexit.register(remove_instance_record)
 
     log.info("%s v%s", APP_NAME, APP_VERSION)
     log.info("SQLite database: %s (%d records)", storage.db_path, storage.count())
@@ -360,4 +428,5 @@ def serve(host: str = HOST, port: int = PORT) -> None:
         log.info("Shutdown signal received - closing server")
     finally:
         server.server_close()
+        remove_instance_record()
         log.info("Server stopped")
