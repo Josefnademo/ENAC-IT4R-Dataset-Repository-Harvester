@@ -4,16 +4,19 @@ The dashboard lets a researcher glance at a CSV, a PDF, source code or the table
 of contents of a multi-gigabyte ZIP without downloading the record. This module
 therefore never reads more than a hard byte budget per format, and inspects
 remote ZIP archives through HTTP ``Range`` requests so that only the central
-directory travels over the wire. A file stored inside such an archive can be
-previewed on its own (``inner`` argument): only that member's bytes are read.
+directory travels over the wire. TAR archives have no directory, so they are
+streamed once under a 25 MB budget instead. A file stored inside either archive
+can be previewed on its own (``inner`` argument): only that member is read.
 
 ``PREVIEW_REGISTRY`` is the single declarative table mapping every previewable
 extension (or exact basename such as ``Makefile``) to a handler kind and its
-byte budget, and direct URLs and ZIP members both render through the same
+byte budget, and direct URLs and archive members both render through the same
 byte parsers. Spreadsheets (``.xlsx``) and Jupyter notebooks (``.ipynb``) are
 parsed with the standard library only — ``zipfile`` plus ``xml.etree`` for the
 former, ``json`` for the latter — so a tabular file always reaches the same
-Table/Profile/Chart views whatever its container.
+Table/Profile/Chart views whatever its container. TIFF rasters are decoded with
+``struct`` + ``zlib`` into a PNG data URI, videos are hot-linked to the native
+``<video>`` element, and nothing ever leaves the standard library.
 
 Security: only ``https://`` URLs on ``zenodo.org`` or ``infoscience.epfl.ch``
 are accepted (SSRF allow-list), and every fetch is bounded.
@@ -28,8 +31,11 @@ import json
 import logging
 import math
 import re
+import struct
+import tarfile
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlsplit
 
@@ -48,6 +54,13 @@ ALLOWED_HOSTS = ("zenodo.org", "infoscience.epfl.ch")
 TABULAR_BYTE_LIMIT = 262144      # 256 KB
 STRUCTURED_BYTE_LIMIT = 1048576  # 1 MB
 TEXT_BYTE_LIMIT = 262144         # 256 KB
+#: GeoJSON is drawn on a Leaflet map, so the map itself — not a text pane — is
+#: what the budget protects: 5 MB covers the large survey exports while the
+#: feature list is sampled separately (:data:`MAX_GEOJSON_FEATURES`).
+MAX_GEOJSON_BYTES = 5 * 1024 * 1024
+#: A FeatureCollection keeps this many features on the map; the rest is reported
+#: by a banner instead of falling back to raw JSON.
+MAX_GEOJSON_FEATURES = 2500
 MAX_TABLE_ROWS = 100
 MAX_ZIP_ENTRIES = 200
 
@@ -60,13 +73,33 @@ MAX_INNER_PDF_BYTES = 8 * 1024 * 1024
 #: A spreadsheet is unzipped and parsed in memory: cap it well below the ZIP
 #: member ceiling so one Excel sheet cannot stall the request handler.
 MAX_INNER_XLSX_BYTES = 4 * 1024 * 1024
+#: A TAR archive has no central directory, so the whole (compressed) archive is
+#: streamed once and read in memory: 25 MB is the hard inspection budget.
+MAX_TAR_BYTES = 25 * 1024 * 1024
+#: A TIFF raster is decoded in pure Python: only files within this budget are
+#: expanded, larger ones report their header card instead.
+MAX_TIFF_INLINE_BYTES = 12 * 1024 * 1024
+#: Prefix read when a TIFF is larger than the inline budget: enough for the
+#: header, the IFD chain and a typical GeoTIFF key directory.
+TIFF_HEADER_PREFIX_BYTES = 1024 * 1024
+#: Decoding allocates the whole raster: 16 M samples is ~48 MB as RGB.
+MAX_TIFF_PIXELS = 16_000_000
 
 IMAGE_MIME_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
+    ".gif": "image/gif",
     ".svg": "image/svg+xml",
+}
+
+#: Video never travels through the backend: the browser streams it from the
+#: repository host, so no byte budget applies.
+VIDEO_MIME_TYPES = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
 }
 
 #: Source code, configuration and documentation all share the text viewer.
@@ -76,6 +109,9 @@ _TEXT_EXTENSIONS = (
     ".py", ".sh", ".bash", ".zsh", ".js", ".ts", ".jsx", ".tsx", ".vue",
     ".c", ".cpp", ".h", ".hpp", ".rs", ".go", ".java",
     ".r", ".jl", ".m", ".sql",
+    ".cff", ".rmd", ".cs", ".groovy", ".tcl", ".ijm",
+    ".xyz", ".sha256", ".in", ".errors",
+    ".cif", ".pdb",
     ".gitignore", ".env.example",
 )
 
@@ -85,17 +121,29 @@ PREVIEW_REGISTRY: Dict[str, Tuple[str, int]] = {
     ".csv": ("table", TABULAR_BYTE_LIMIT),
     ".tsv": ("table", TABULAR_BYTE_LIMIT),
     ".xlsx": ("xlsx", MAX_INNER_XLSX_BYTES),
-    ".json": ("structured", STRUCTURED_BYTE_LIMIT),
-    ".geojson": ("structured", STRUCTURED_BYTE_LIMIT),
+    ".json": ("structured", MAX_GEOJSON_BYTES),
+    ".geojson": ("structured", MAX_GEOJSON_BYTES),
     ".ipynb": ("notebook", STRUCTURED_BYTE_LIMIT),
     ".zip": ("zip", 0),
+    # TAR archives are read whole (no central directory), so the listing and its
+    # members share the same 25 MB fetch budget.
+    ".tar": ("tar", 0),
+    ".tar.gz": ("tar", 0),
+    ".tgz": ("tar", 0),
+    ".tar.bz2": ("tar", 0),
+    ".tbz2": ("tar", 0),
+    ".tar.xz": ("tar", 0),
+    ".txz": ("tar", 0),
     ".pdf": ("pdf", MAX_INNER_PDF_BYTES),
+    ".tif": ("tiff", MAX_TIFF_INLINE_BYTES),
+    ".tiff": ("tiff", MAX_TIFF_INLINE_BYTES),
     # Extensionless files every repository and code archive contains.
     "makefile": ("text", TEXT_BYTE_LIMIT),
     "dockerfile": ("text", TEXT_BYTE_LIMIT),
     "license": ("text", TEXT_BYTE_LIMIT),
     "readme": ("text", TEXT_BYTE_LIMIT),
     **{ext: ("image", MAX_INNER_IMAGE_BYTES) for ext in IMAGE_MIME_TYPES},
+    **{ext: ("video", 0) for ext in VIDEO_MIME_TYPES},
     **{ext: ("text", TEXT_BYTE_LIMIT) for ext in _TEXT_EXTENSIONS},
 }
 
@@ -164,11 +212,15 @@ ARCHIVE_UNSUPPORTED_REASON = "Archive format — download to inspect locally"
 NO_RANGE_REASON = "Remote server does not support partial ZIP inspection"
 BAD_ZIP_REASON = "Cannot read the remote ZIP central directory"
 BAD_XLSX_REASON = "Cannot read the spreadsheet container"
-#: Archives that are not ZIP cannot be inspected in the browser at all; the
-#: generic "binary scientific format" wording would be misleading for them.
-_ARCHIVE_EXTENSIONS = (
-    ".zip", ".tar.gz", ".tgz", ".tar", ".rar", ".7z", ".bz2", ".xz",
+BAD_TAR_REASON = "Cannot read the TAR archive (damaged or non-TAR content)"
+INNER_VIDEO_REASON = (
+    "Video streams from the repository host — download the archive member to play it"
 )
+#: Archives that cannot be inspected at all. ZIP and TAR are handled above; the
+#: remaining formats either need a proprietary decoder or are a single compressed
+#: stream with no member list, so the generic "binary scientific format" wording
+#: would be misleading for them.
+_ARCHIVE_EXTENSIONS = (".zip", ".rar", ".7z", ".bz2", ".xz")
 
 
 def _unsupported_reason(filename: str) -> str:
@@ -670,19 +722,287 @@ def _parse_notebook_bytes(raw: bytes, truncated: bool) -> Dict[str, Any]:
     }
 
 
+# ------------------------------------------------------------------ GeoJSON
+#: Swisstopo approximate CH1903 -> WGS84 formulas are accurate to ~1 m, which is
+#: far beyond what a Leaflet preview at country scale needs. Swiss datasets are
+#: stored in metres (LV95: easting ~2.7 M, northing ~1.2 M; LV03: ~600 k/~200 k),
+#: so plotting them as lon/lat would put the map in the Atlantic off Africa.
+SWISS_LV95_BOUNDS = ((2480000.0, 2840000.0), (1070000.0, 1300000.0))
+SWISS_LV03_BOUNDS = ((480000.0, 840000.0), (70000.0, 300000.0))
+#: LV95 keeps the LV03 metres but adds a 2 000 000 / 1 000 000 offset, so the
+#: approximate formulas (defined on LV03) need that shift removed first.
+SWISS_LV95_OFFSET = (2000000.0, 1000000.0)
+
+
+def _ch1903_to_wgs84(easting: float, northing: float) -> Tuple[float, float]:
+    """Official Swisstopo approximate transformation: ``(lat, lon)`` in degrees."""
+    y = (easting - 600000.0) / 1000000.0
+    x = (northing - 200000.0) / 1000000.0
+    latitude = (
+        16.9023892
+        + 3.238272 * x
+        - 0.270978 * y * y
+        - 0.002528 * x * x
+        - 0.0447 * y * y * x
+        - 0.0140 * x * x * x
+    )
+    longitude = (
+        2.6779094
+        + 4.728982 * y
+        + 0.791484 * y * x
+        + 0.1306 * y * x * x
+        - 0.0436 * y * y * y
+    )
+    return latitude * 100.0 / 36.0, longitude * 100.0 / 36.0
+
+
+def _swiss_epsg(easting: float, northing: float) -> str:
+    """``"EPSG:2056"`` / ``"EPSG:21781"`` when a position falls in Swiss metres."""
+    (e_low, e_high), (n_low, n_high) = SWISS_LV95_BOUNDS
+    if e_low <= easting <= e_high and n_low <= northing <= n_high:
+        return "EPSG:2056"
+    (e_low, e_high), (n_low, n_high) = SWISS_LV03_BOUNDS
+    if e_low <= easting <= e_high and n_low <= northing <= n_high:
+        return "EPSG:21781"
+    return ""
+
+
+def _reproject_positions(node: Any, found: set) -> None:
+    """Rewrite every ``[easting, northing]`` pair of one coordinates array."""
+    if not isinstance(node, list) or not node:
+        return
+    head = node[0]
+    if isinstance(head, (int, float)) and not isinstance(head, bool):
+        if len(node) >= 2 and isinstance(node[1], (int, float)):
+            easting, northing = float(node[0]), float(node[1])
+            code = _swiss_epsg(easting, northing)
+            if code:
+                if code == "EPSG:2056":
+                    easting -= SWISS_LV95_OFFSET[0]
+                    northing -= SWISS_LV95_OFFSET[1]
+                latitude, longitude = _ch1903_to_wgs84(easting, northing)
+                node[0], node[1] = longitude, latitude
+                found.add(code)
+        return
+    for child in node:
+        _reproject_positions(child, found)
+
+
+def _reproject_geometry(geometry: Any, found: set) -> None:
+    """Reproject one geometry, recursing into a ``GeometryCollection``."""
+    if not isinstance(geometry, dict):
+        return
+    if geometry.get("type") == "GeometryCollection":
+        for child in geometry.get("geometries") or []:
+            _reproject_geometry(child, found)
+        return
+    _reproject_positions(geometry.get("coordinates"), found)
+
+
+#: EPSG codes the Swisstopo approximate formulas can transform, and the names
+#: that identify the same datum when a file declares ``CH1903`` instead of a code.
+SWISS_CRS_CODES = frozenset({"2056", "21781"})
+SWISS_CRS_NAMES = ("ch1903", "lv95", "lv03", "swiss")
+#: Declared CRS names whose coordinates are **already** longitude/latitude:
+#: nothing to transform and no warning to show, even though the code is not Swiss.
+GEOGRAPHIC_CRS_CODES = frozenset({"4326", "4258", "4979"})
+GEOGRAPHIC_CRS_NAMES = ("crs84", "wgs 84", "wgs84")
+_CRS_DIGITS_RE = re.compile(r"\d{4,5}")
+
+
+def _geojson_crs_name(geojson: Dict[str, Any]) -> str:
+    """Declared CRS name of a GeoJSON document, ``""`` when it declares none.
+
+    Both spellings found in the wild are accepted: the GeoJSON 2008 member
+    ``{"type": "name", "properties": {"name": "urn:ogc:def:crs:EPSG::27700"}}``
+    and the older shorthand ``{"type": "EPSG", "properties": {"code": 2056}}``.
+    """
+    crs = geojson.get("crs")
+    if isinstance(crs, str):
+        return crs.strip()
+    if isinstance(crs, dict):
+        properties = crs.get("properties")
+        if isinstance(properties, dict):
+            name = properties.get("name")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+            code = properties.get("code")
+            if isinstance(code, (int, str)) and str(code).strip():
+                return f"EPSG:{code}"
+        if isinstance(crs.get("code"), (int, str)) and str(crs["code"]).strip():
+            return f"EPSG:{crs['code']}"
+    return ""
+
+
+def _classify_geojson_crs(name: str) -> str:
+    """``"none"``, ``"swiss"``, ``"geographic"`` or ``"foreign"`` for one CRS name."""
+    if not name:
+        return "none"
+    folded = name.casefold()
+    if any(marker in folded for marker in SWISS_CRS_NAMES):
+        return "swiss"
+    codes = set(_CRS_DIGITS_RE.findall(folded))
+    if codes & SWISS_CRS_CODES:
+        return "swiss"
+    if codes & GEOGRAPHIC_CRS_CODES or any(
+        marker in folded for marker in GEOGRAPHIC_CRS_NAMES
+    ):
+        return "geographic"
+    return "foreign"
+
+
+def _transform_swiss_geojson(
+    geojson: Dict[str, Any],
+) -> Tuple[List[str], str]:
+    """Project Swiss LV95/LV03 geometries to WGS84 in place.
+
+    Returns ``(reprojected_codes, unsupported_crs)``. The conversion only runs
+    when the document declares no CRS or declares a Swiss one (``2056`` /
+    ``21781`` / ``CH1903``): a British National Grid ``EPSG::27700`` dataset
+    stores ``[532949, 179188]``, which falls inside the Swiss LV03 metre ranges
+    by accident, so an explicit foreign CRS is never rewritten — its name is
+    returned instead so the viewer can explain why the map is not authoritative.
+    A geographic declaration (``CRS84``, ``EPSG:4326``) needs no warning: the
+    coordinates are already what Leaflet expects.
+    """
+    crs_name = _geojson_crs_name(geojson)
+    declared = _classify_geojson_crs(crs_name)
+    if declared == "foreign":
+        return [], crs_name
+    if declared == "geographic":
+        return [], ""
+
+    found: set = set()
+
+    def visit(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        node_type = node.get("type")
+        if node_type == "FeatureCollection":
+            for feature in node.get("features") or []:
+                visit(feature)
+        elif node_type == "Feature":
+            _reproject_geometry(node.get("geometry"), found)
+        else:
+            _reproject_geometry(node, found)
+
+    visit(geojson)
+    return sorted(found), ""
+
+
+def _geojson_payload(
+    geojson: Dict[str, Any], truncated_preview: bool = False
+) -> Dict[str, Any]:
+    """Assemble the ``kind: geojson`` payload shared by parsed and recovered docs."""
+    payload: Dict[str, Any] = {"kind": "geojson", "geojson": geojson}
+    features = geojson.get("features")
+    if isinstance(features, list) and len(features) > MAX_GEOJSON_FEATURES:
+        payload["feature_count"] = len(features)
+        payload["features_shown"] = MAX_GEOJSON_FEATURES
+        geojson["features"] = features[:MAX_GEOJSON_FEATURES]
+    reprojected, unsupported_crs = _transform_swiss_geojson(geojson)
+    if reprojected:
+        payload["reprojected_from"] = reprojected
+    if unsupported_crs:
+        payload["unsupported_crs"] = unsupported_crs
+    if truncated_preview:
+        payload["features_shown"] = len(geojson.get("features") or [])
+        payload["truncated_preview"] = True
+    return payload
+
+
+#: ``"features"`` opening the array of a FeatureCollection.
+_GEOJSON_FEATURES_RE = re.compile(r'"features"\s*:\s*\[')
+
+
+def _geojson_head(head_text: str) -> Dict[str, Any]:
+    """Parse the members declared before ``"features"`` (``type``, ``crs``, …)."""
+    head = head_text.strip().rstrip(",").rstrip()
+    if not head.startswith("{"):
+        return {}
+    try:
+        parsed = json.loads(head + ', "features": []}')
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _recover_geojson_collection(
+    text: str, ext: str = ""
+) -> Optional[Dict[str, Any]]:
+    """Rebuild a FeatureCollection from a GeoJSON buffer cut by the byte budget.
+
+    A 40 MB FeatureCollection truncated at 5 MB can never be valid JSON, yet its
+    ``"features": [`` array is a flat list of objects: scanning it with
+    ``json.JSONDecoder().raw_decode()`` recovers every **complete** Feature before
+    the cut (up to :data:`MAX_GEOJSON_FEATURES`), so a massive file still reaches
+    the Leaflet map instead of degrading to a text dump. ``type`` and ``crs``
+    travel before the features, so they are read from the surviving head.
+
+    Returns ``None`` when the document is not a FeatureCollection or when the
+    buffer ends inside the first feature (nothing complete to show).
+    """
+    match = _GEOJSON_FEATURES_RE.search(text)
+    if match is None:
+        return None
+    head = _geojson_head(text[: match.start()])
+    is_collection = (
+        head.get("type") == "FeatureCollection"
+        or str(ext).casefold() == ".geojson"
+    )
+    if not is_collection:
+        return None
+
+    decoder = json.JSONDecoder()
+    features: List[Any] = []
+    index = match.end()
+    length = len(text)
+    while len(features) < MAX_GEOJSON_FEATURES and index < length:
+        while index < length and text[index] in " \t\r\n,":
+            index += 1
+        if index >= length or text[index] == "]":
+            break
+        try:
+            value, index = decoder.raw_decode(text, index)
+        except ValueError:
+            break  # the byte budget landed inside this feature
+        if isinstance(value, dict):
+            features.append(value)
+    if not features:
+        return None
+
+    collection: Dict[str, Any] = {"type": "FeatureCollection", "features": features}
+    if isinstance(head.get("crs"), (dict, str)):
+        collection["crs"] = head["crs"]
+    return collection
+
+
 def _parse_structured_bytes(
     raw: bytes, truncated: bool, ext: str = ""
 ) -> Dict[str, Any]:
     """JSON/GeoJSON from a bounded buffer; unparsable input degrades to text.
 
-    A ``.geojson`` cut at the byte budget can never be valid JSON, so the
-    fallback is flagged with ``geojson_truncated``: the viewer then explains that
-    the map preview limit — not the file — is what hides the geometry.
+    A `.geojson` cut at the byte budget can never be parsed as one JSON document,
+    so its ``"features"`` array is scanned incrementally instead
+    (:func:`_recover_geojson_collection`): a 40 MB FeatureCollection truncated at
+    5 MB still renders on the map with the features recovered before the cut and
+    a ``truncated_preview`` banner. Only a file that yields no complete Feature at
+    all falls back to text, flagged with ``geojson_truncated`` so the viewer can
+    explain that the map preview limit — not the file — is what hides the geometry.
+
+    A parsed GeoJSON is additionally sampled to :data:`MAX_GEOJSON_FEATURES`
+    features and reprojected when its coordinates are Swiss LV95/LV03 metres (and
+    the document declares no other CRS), so both a 4 000-polygon survey export and
+    a Swisstopo dataset still reach the Leaflet map.
     """
     text = _decode(raw)
     try:
         parsed = json.loads(text)
     except ValueError:
+        if truncated:
+            recovered = _recover_geojson_collection(text, ext)
+            if recovered is not None:
+                return _geojson_payload(recovered, truncated_preview=True)
         fallback: Dict[str, Any] = {
             "kind": "text",
             "truncated": truncated,
@@ -692,7 +1012,7 @@ def _parse_structured_bytes(
             fallback["geojson_truncated"] = True
         return fallback
     if isinstance(parsed, dict) and parsed.get("type") in GEOJSON_TYPES:
-        return {"kind": "geojson", "geojson": parsed}
+        return _geojson_payload(parsed)
     return {
         "kind": "json",
         "content": json.dumps(parsed, indent=2, ensure_ascii=False),
@@ -716,6 +1036,8 @@ def _render_bytes(
         return _parse_notebook_bytes(raw, truncated)
     if kind == "structured":
         return _parse_structured_bytes(raw, truncated, file_extension(filename))
+    if kind == "tiff":
+        return _parse_tiff_bytes(raw, truncated)
     return _parse_text_bytes(raw, truncated)
 
 
@@ -723,7 +1045,7 @@ def _build_preview_payload(payload: Dict[str, Any], limit: int) -> Dict[str, Any
     """Attach the byte budget to a payload the byte limit actually cut.
 
     The viewer derives its truncation banner from ``byte_limit`` instead of
-    hardcoding "256 KB", so a text file (256 KB) and a GeoJSON document (1 MB)
+    hardcoding "256 KB", so a text file (256 KB) and a GeoJSON document (5 MB)
     both report the number that really applies. Complete payloads carry no
     budget at all: nothing was dropped, so there is nothing to explain.
     """
@@ -882,11 +1204,516 @@ class _HttpRangeFile(io.RawIOBase):
             raise OSError(f"range request failed: {exc}") from exc
 
 
+# ---------------------------------------------------------------------- TIFF
+#: IFD tags the metadata card reads. Everything else is ignored, so an unusual
+#: private tag can never derail the parse.
+_TIFF_TAGS = {
+    256: "width",
+    257: "height",
+    258: "bits_per_sample",
+    259: "compression",
+    262: "photometric",
+    273: "strip_offsets",
+    277: "samples_per_pixel",
+    278: "rows_per_strip",
+    279: "strip_byte_counts",
+    284: "planar_configuration",
+    317: "predictor",
+    322: "tile_width",
+    323: "tile_length",
+    324: "tile_offsets",
+    325: "tile_byte_counts",
+    339: "sample_format",
+    33550: "model_pixel_scale",
+    33922: "model_tiepoint",
+    34735: "geo_key_directory",
+}
+#: TIFF field types -> ``struct`` code and byte width of one value.
+_TIFF_FIELD_TYPES = {
+    1: ("B", 1),    # BYTE
+    2: ("c", 1),    # ASCII
+    3: ("H", 2),    # SHORT
+    4: ("I", 4),    # LONG
+    6: ("b", 1),    # SBYTE
+    7: ("B", 1),    # UNDEFINED
+    8: ("h", 2),    # SSHORT
+    9: ("i", 4),    # SLONG
+    11: ("f", 4),   # FLOAT
+    12: ("d", 8),   # DOUBLE
+    16: ("Q", 8),   # LONG8 (BigTIFF satellite products)
+}
+TIFF_COMPRESSION_NAMES = {
+    1: "uncompressed",
+    5: "LZW",
+    6: "JPEG (old-style)",
+    7: "JPEG",
+    8: "Deflate",
+    32773: "PackBits",
+    32946: "Deflate",
+    50000: "ZSTD",
+    50001: "WebP",
+}
+#: The in-browser decoder covers the shapes scientific rasters actually use.
+TIFF_DECODABLE_COMPRESSIONS = (1, 8, 32773, 32946)
+TIFF_PHOTOMETRIC_NAMES = {
+    0: "WhiteIsZero (grayscale)",
+    1: "BlackIsZero (grayscale)",
+    2: "RGB",
+    3: "Palette",
+    5: "CMYK",
+    6: "YCbCr",
+    8: "CIELab",
+}
+
+
+class _TiffUndecodable(Exception):
+    """The header is readable but the raster cannot be expanded in pure Python."""
+
+
+def _tiff_read_fields(raw: bytes) -> Dict[int, Any]:
+    """Parse IFD0 into ``{tag_number: value or list of values}`` with ``struct``.
+
+    Only the first IFD is needed: strips, tiles, dimensions and the GeoTIFF keys
+    of an ordinary ``.tif`` all live there, and a multi-page container keeps its
+    remaining frames behind the same offsets. Values stored out of line that fall
+    outside the fetched bytes are skipped instead of aborting the parse, which is
+    what lets a bounded prefix still describe a 4 GB raster.
+    """
+    if len(raw) < 8:
+        raise ValueError("too few bytes for a TIFF header")
+    if raw[:4] == b"II\x2a\x00":
+        endian = "<"
+    elif raw[:4] == b"MM\x00\x2a":
+        endian = ">"
+    else:
+        raise ValueError("not a TIFF (unexpected byte-order marker)")
+
+    ifd_offset = struct.unpack(endian + "I", raw[4:8])[0]
+    if ifd_offset + 2 > len(raw):
+        raise ValueError("IFD offset lies beyond the fetched bytes")
+    entry_count = struct.unpack(endian + "H", raw[ifd_offset:ifd_offset + 2])[0]
+
+    fields: Dict[int, Any] = {}
+    for index in range(entry_count):
+        start = ifd_offset + 2 + index * 12
+        if start + 12 > len(raw):
+            break
+        tag, field_type, value_count = struct.unpack(
+            endian + "HHI", raw[start:start + 8]
+        )
+        unit = _TIFF_FIELD_TYPES.get(field_type)
+        if unit is None or tag not in _TIFF_TAGS:
+            continue
+        code, width = unit
+        total = width * value_count
+        if total <= 4:
+            payload = raw[start + 8:start + 8 + total]
+        else:
+            offset = struct.unpack(endian + "I", raw[start + 8:start + 12])[0]
+            payload = raw[offset:offset + total]
+        if len(payload) < total:
+            continue
+        if field_type == 2:
+            fields[tag] = payload.split(b"\x00")[0].decode("latin-1")
+        else:
+            values = list(struct.unpack(endian + code * value_count, payload))
+            fields[tag] = values[0] if value_count == 1 else values
+    return fields
+
+
+
 _RANGE_TOTAL_RE = re.compile(r"bytes\s+\d+-\d+/(\d+)", re.IGNORECASE)
 
 
-def _remote_zip_size(url: str) -> Optional[int]:
-    """Return the remote size when Range requests are honoured, else ``None``."""
+def _tiff_number(fields: Dict[int, Any], tag: int, default: float = 0) -> float:
+    value = fields.get(tag, default)
+    if isinstance(value, list):
+        value = value[0] if value else default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _tiff_numbers(fields: Dict[int, Any], tag: int) -> List[float]:
+    value = fields.get(tag)
+    if value is None:
+        return []
+    values = value if isinstance(value, list) else [value]
+    return [float(item) for item in values if isinstance(item, (int, float))]
+
+
+def _tiff_epsg(fields: Dict[int, Any]) -> Optional[int]:
+    """ProjectedCSTypeGeoKey / GeographicTypeGeoKey of a GeoTIFF, when inline."""
+    keys = _tiff_numbers(fields, 34735)
+    for index in range(4, len(keys) - 3, 4):
+        key_id, location, _count, value = keys[index:index + 4]
+        if int(key_id) in (2048, 3072) and int(location) == 0 and value:
+            return int(value)
+    return None
+
+
+def _tiff_metadata(fields: Dict[int, Any]) -> Dict[str, Any]:
+    """The compact metadata card: dimensions, depth, channels, compression, CRS."""
+    bits = [int(value) for value in _tiff_numbers(fields, 258)] or [8]
+    channels = int(_tiff_number(fields, 277, len(bits))) or len(bits)
+    compression = int(_tiff_number(fields, 259, 1)) or 1
+    photometric = int(_tiff_number(fields, 262, 1))
+    width = int(_tiff_number(fields, 256, 0))
+    height = int(_tiff_number(fields, 257, 0))
+    metadata: Dict[str, Any] = {
+        "width": width,
+        "height": height,
+        "pixel_count": width * height,
+        "bit_depth": bits[0],
+        "bits_per_sample": bits,
+        "channels": channels,
+        "samples_per_pixel": channels,
+        "compression": TIFF_COMPRESSION_NAMES.get(compression, f"code {compression}"),
+        "compression_code": compression,
+        "compression_supported": compression in TIFF_DECODABLE_COMPRESSIONS,
+        "photometric": TIFF_PHOTOMETRIC_NAMES.get(photometric, f"code {photometric}"),
+        "planar": "chunky" if int(_tiff_number(fields, 284, 1)) == 1 else "planar",
+        "tiled": 324 in fields,
+        "geotiff": False,
+    }
+    scale = _tiff_numbers(fields, 33550)
+    tiepoint = _tiff_numbers(fields, 33922)
+    epsg = _tiff_epsg(fields)
+    if scale or tiepoint or epsg:
+        metadata["geotiff"] = True
+        if scale:
+            metadata["pixel_scale"] = [round(value, 6) for value in scale[:3]]
+        if tiepoint:
+            metadata["tiepoint"] = [round(value, 4) for value in tiepoint[:6]]
+        if epsg:
+            metadata["epsg"] = epsg
+    return metadata
+
+
+def _packbits_decode(data: bytes) -> bytes:
+    """PackBits (TIFF compression 32773): run-length packing, 127/-127 header."""
+    out = bytearray()
+    index = 0
+    length = len(data)
+    while index < length:
+        header = data[index]
+        index += 1
+        if header < 128:                      # literal run of header + 1 bytes
+            end = index + header + 1
+            out.extend(data[index:end])
+            index = end
+        elif header > 128:                    # repeat the next byte 257 - header
+            if index >= length:
+                break
+            out.extend(bytes([data[index]]) * (257 - header))
+            index += 1
+        # header == 128 is a no-op
+    return bytes(out)
+
+
+def _tiff_strip_bytes(data: bytes, compression: int) -> bytes:
+    """Inflate one strip/tile according to its compression tag."""
+    if compression == 1:
+        return data
+    if compression in (8, 32946):
+        try:
+            return zlib.decompress(data)
+        except zlib.error:
+            try:
+                return zlib.decompress(data, -15)   # raw deflate stream
+            except zlib.error as exc:
+                raise _TiffUndecodable(f"corrupt Deflate strip: {exc}") from exc
+    return _packbits_decode(data)
+
+
+def _tiff_undo_predictor(
+    data: bytes, rows: int, stride: int, channels: int, endian: str, sample_bytes: int
+) -> bytes:
+    """Reverse horizontal differencing (predictor 2) row by row."""
+    out = bytearray(data[: rows * stride])
+    if sample_bytes == 1:
+        for row in range(rows):
+            base = row * stride
+            for index in range(base + channels, base + stride):
+                out[index] = (out[index] + out[index - channels]) & 0xFF
+        return bytes(out)
+    for row in range(rows):
+        base = row * stride
+        values = list(
+            struct.unpack(endian + "H" * (stride // 2), bytes(out[base:base + stride]))
+        )
+        for index in range(channels, len(values)):
+            values[index] = (values[index] + values[index - channels]) & 0xFFFF
+        out[base:base + stride] = struct.pack(endian + "H" * len(values), *values)
+    return bytes(out)
+
+
+def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+    """One PNG chunk: length, tag, payload and its CRC-32."""
+    return (
+        struct.pack(">I", len(payload))
+        + tag
+        + payload
+        + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+    )
+
+
+def _png_bytes(width: int, height: int, channels: int, pixels: bytes) -> bytes:
+    """Encode an 8-bit grayscale, gray+alpha, RGB or RGBA raster as a PNG.
+
+    ``zlib`` and ``struct`` are enough: no imaging library is involved, and a
+    browser renders the result as a plain ``data:image/png`` URI.
+    """
+    colour_type = {1: 0, 2: 4, 3: 2, 4: 6}[channels]
+    stride = width * channels
+    rows = b"".join(
+        b"\x00" + pixels[row * stride:(row + 1) * stride] for row in range(height)
+    )
+    header = struct.pack(">IIBBBBB", width, height, 8, colour_type, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", header)
+        + _png_chunk(b"IDAT", zlib.compress(rows, 6))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _tiff_blit_strips(
+    raw: bytes,
+    fields: Dict[int, Any],
+    pixels: bytearray,
+    height: int,
+    stride: int,
+    channels: int,
+    sample_bytes: int,
+    endian: str,
+    compression: int,
+    predictor: int,
+) -> None:
+    """Copy every decoded strip into the raster buffer at its row offset."""
+    offsets = [int(value) for value in _tiff_numbers(fields, 273)]
+    counts = [int(value) for value in _tiff_numbers(fields, 279)]
+    rows_per_strip = int(_tiff_number(fields, 278, height)) or height
+    rows_per_strip = max(1, min(rows_per_strip, height))
+    for index, offset in enumerate(offsets):
+        count = counts[index] if index < len(counts) else 0
+        rows = min(rows_per_strip, height - index * rows_per_strip)
+        if count <= 0 or rows <= 0:
+            continue
+        data = _tiff_strip_bytes(raw[offset:offset + count], compression)
+        needed = rows * stride
+        if len(data) < needed:
+            raise _TiffUndecodable("a strip is shorter than its declared dimensions")
+        if predictor == 2:
+            data = _tiff_undo_predictor(
+                data, rows, stride, channels, endian, sample_bytes
+            )
+        start = index * rows_per_strip * stride
+        pixels[start:start + needed] = data[:needed]
+
+
+def _tiff_blit_tiles(
+    raw: bytes,
+    fields: Dict[int, Any],
+    pixels: bytearray,
+    width: int,
+    height: int,
+    stride: int,
+    channels: int,
+    sample_bytes: int,
+    endian: str,
+    compression: int,
+    predictor: int,
+) -> None:
+    """Blit each decoded tile into the raster buffer (satellite/product layout)."""
+    tile_width = int(_tiff_number(fields, 322, 0))
+    tile_length = int(_tiff_number(fields, 323, 0))
+    if tile_width <= 0 or tile_length <= 0:
+        raise _TiffUndecodable("tiled TIFF without tile dimensions")
+    offsets = [int(value) for value in _tiff_numbers(fields, 324)]
+    counts = [int(value) for value in _tiff_numbers(fields, 325)]
+    tile_stride = tile_width * channels * sample_bytes
+    across = max(1, (width + tile_width - 1) // tile_width)
+    for index, offset in enumerate(offsets):
+        count = counts[index] if index < len(counts) else 0
+        if count <= 0:
+            continue
+        data = _tiff_strip_bytes(raw[offset:offset + count], compression)
+        if predictor == 2:
+            data = _tiff_undo_predictor(
+                data, tile_length, tile_stride, channels, endian, sample_bytes
+            )
+        tile_row, tile_column = divmod(index, across)
+        copy_width = min(tile_width, width - tile_column * tile_width) * (
+            channels * sample_bytes
+        )
+        for row in range(tile_length):
+            dest_row = tile_row * tile_length + row
+            if dest_row >= height:
+                break
+            source = row * tile_stride
+            if source + copy_width > len(data):
+                raise _TiffUndecodable("a tile is shorter than its declared dimensions")
+            dest = (
+                dest_row * stride + tile_column * tile_width * channels * sample_bytes
+            )
+            pixels[dest:dest + copy_width] = data[source:source + copy_width]
+
+
+def _tiff_raster(
+    raw: bytes, fields: Dict[int, Any], metadata: Dict[str, Any]
+) -> Tuple[bytes, str]:
+    """Decode the strips/tiles of a TIFF into PNG bytes plus a rendering note."""
+    width = int(metadata["width"])
+    height = int(metadata["height"])
+    channels = int(metadata["channels"])
+    depth = int(metadata["bit_depth"])
+    compression = int(metadata["compression_code"])
+
+    if width <= 0 or height <= 0:
+        raise _TiffUndecodable("the header carries no usable dimensions")
+    if depth not in (8, 16):
+        raise _TiffUndecodable(f"{depth}-bit samples are not decoded in the browser")
+    if channels not in (1, 2, 3, 4):
+        raise _TiffUndecodable(
+            f"{channels} samples per pixel is not a supported colour layout"
+        )
+    if compression not in TIFF_DECODABLE_COMPRESSIONS:
+        raise _TiffUndecodable(
+            f"{metadata['compression']} compression cannot be expanded in pure Python"
+        )
+    if metadata["planar"] != "chunky":
+        raise _TiffUndecodable(
+            "band-separated (planar) TIFF is not decoded in the browser"
+        )
+    if int(_tiff_number(fields, 262, 1)) not in (0, 1, 2):
+        raise _TiffUndecodable(
+            f"{metadata['photometric']} samples need a colour-mapping step the "
+            "browser preview does not implement"
+        )
+    if width * height > MAX_TIFF_PIXELS:
+        raise _TiffUndecodable(
+            f"{width}×{height} px exceeds the in-browser decode budget"
+        )
+
+    endian = "<" if raw[:2] == b"II" else ">"
+    sample_bytes = depth // 8
+    stride = width * channels * sample_bytes
+    pixels = bytearray(height * stride)
+    predictor = int(_tiff_number(fields, 317, 1))
+
+    if 324 in fields:
+        _tiff_blit_tiles(
+            raw, fields, pixels, width, height, stride, channels,
+            sample_bytes, endian, compression, predictor,
+        )
+    else:
+        _tiff_blit_strips(
+            raw, fields, pixels, height, stride, channels,
+            sample_bytes, endian, compression, predictor,
+        )
+
+    colour_samples = channels - 1 if channels in (2, 4) else channels
+    if sample_bytes == 2:
+        values = struct.unpack(
+            endian + "H" * (height * width * channels), bytes(pixels)
+        )
+        colour = [
+            value
+            for index, value in enumerate(values)
+            if index % channels < colour_samples
+        ]
+        low, high = (min(colour), max(colour)) if colour else (0, 65535)
+        span = (high - low) or 1
+        stretched = bytearray(len(values))
+        for index, value in enumerate(values):
+            if index % channels < colour_samples:
+                stretched[index] = int(round((value - low) * 255 / span))
+            else:
+                stretched[index] = value >> 8
+        raster = bytes(stretched)
+        note = f"16-bit samples normalised from {low}..{high} to 0..255."
+    else:
+        raster = bytes(pixels)
+        note = "8-bit samples rendered as stored."
+
+    if int(_tiff_number(fields, 262, 1)) == 0:
+        inverted = bytearray(raster)
+        for index in range(0, len(inverted), channels):
+            for channel in range(colour_samples):
+                inverted[index + channel] = 255 - inverted[index + channel]
+        raster = bytes(inverted)
+        note += " WhiteIsZero photometric inverted."
+
+    return _png_bytes(width, height, channels, raster), note
+
+
+def _parse_tiff_bytes(raw: bytes, truncated: bool = False) -> Dict[str, Any]:
+    """Header card for any TIFF, plus a PNG preview when the raster is decodable."""
+    try:
+        fields = _tiff_read_fields(raw)
+    except (ValueError, struct.error) as exc:
+        return {
+            "kind": "unsupported",
+            "reason": f"Cannot read the TIFF header: {exc}",
+            "truncated": truncated,
+        }
+
+    metadata = _tiff_metadata(fields)
+    payload: Dict[str, Any] = {"kind": "tiff", "metadata": metadata}
+    try:
+        png, note = _tiff_raster(raw, fields, metadata)
+    except _TiffUndecodable as exc:
+        payload["reason"] = (
+            f"{exc} — the extracted header metadata is shown instead; download the "
+            "original for full-resolution viewing."
+        )
+        return payload
+
+    payload["image_url"] = "data:image/png;base64," + base64.b64encode(png).decode(
+        "ascii"
+    )
+    payload["note"] = note
+    return payload
+
+
+def _preview_tiff(url: str) -> Dict[str, Any]:
+    """Preview a TIFF/GeoTIFF: decoded raster when small, header card otherwise.
+
+    The full file is only read when it fits the inline budget. A larger raster is
+    described from a 1 MB prefix instead, so a 4 GB satellite scene still answers
+    with its dimensions, depth, compression and GeoTIFF keys after one small
+    range request.
+    """
+    size = _remote_file_size(url)
+    if size and size > MAX_TIFF_INLINE_BYTES:
+        raw, _ = _fetch_bytes(url, TIFF_HEADER_PREFIX_BYTES)
+        payload = _parse_tiff_bytes(raw, True)
+        payload["file_bytes"] = size
+        if "image_url" not in payload:
+            payload["reason"] = (
+                f"TIFF is {human_size(size)} — beyond the "
+                f"{MAX_TIFF_INLINE_BYTES // 1048576} MB in-browser decode limit, so "
+                "only its header was read. Download the original for "
+                "full-resolution viewing."
+            )
+        return payload
+
+    raw, truncated = _fetch_bytes(url, MAX_TIFF_INLINE_BYTES)
+    payload = _parse_tiff_bytes(raw, truncated)
+    if truncated:
+        payload["file_bytes"] = size
+    return payload
+
+
+def _remote_file_size(url: str) -> Optional[int]:
+    """Return the remote size when Range requests are honoured, else ``None``.
+
+    The probe is format-agnostic: ZIP uses it to read its central directory, TAR
+    to decide whether the archive fits the inspection budget before streaming it,
+    and TIFF to avoid pulling a multi-gigabyte raster just for its header.
+    """
     try:
         head = HTTP_SESSION.head(
             url,
@@ -921,9 +1748,26 @@ def _remote_zip_size(url: str) -> Optional[int]:
         return None
 
 
+def _archive_entry(name: str, size: int) -> Dict[str, Any]:
+    """One listing row of a ZIP or TAR archive.
+
+    ``previewable`` is resolved server-side from the same registry the viewer
+    publishes, so the payload is self-describing: the UI can mark (and grey out)
+    rows without duplicating the extension table.
+    """
+    kind, _limit = resolve_preview_spec(name)
+    return {
+        "name": name,
+        "size": int(size),
+        "size_human": human_size(int(size)),
+        "ext": file_extension(name),
+        "previewable": kind not in ("unsupported", "zip", "tar", "video"),
+    }
+
+
 def _preview_zip(url: str) -> Dict[str, Any]:
     """List up to 200 entries of a remote ZIP, reading only its directory."""
-    size = _remote_zip_size(url)
+    size = _remote_file_size(url)
     if not size:
         return {"kind": "unsupported", "reason": NO_RANGE_REASON}
     try:
@@ -934,15 +1778,196 @@ def _preview_zip(url: str) -> Dict[str, Any]:
         return {"kind": "unsupported", "reason": BAD_ZIP_REASON}
 
     entries = [
-        {
-            "name": info.filename,
-            "size": int(info.file_size),
-            "size_human": human_size(int(info.file_size)),
-            "ext": file_extension(info.filename),
-        }
+        _archive_entry(info.filename, int(info.file_size))
         for info in infos[:MAX_ZIP_ENTRIES]
     ]
-    return {"kind": "zip", "entry_count": len(infos), "entries": entries}
+    return {
+        "kind": "zip",
+        "archive_format": "zip",
+        "entry_count": len(infos),
+        "entries": entries,
+    }
+
+
+def _validate_member_path(inner: Any) -> str:
+    """Reject a member path that would escape its archive (``..``, absolute)."""
+    path = str(inner or "").strip().replace("\\", "/")
+    if not path:
+        raise PreviewError("missing 'inner' parameter")
+    segments = path.split("/")
+    if path.startswith("/") or any(
+        segment in ("..", "") for segment in segments[:-1]
+    ):
+        raise PreviewError("Archive entry path escapes the archive.", 400)
+    if segments[-1] == ".." or re.match(r"^[A-Za-z]:", path):
+        raise PreviewError("Archive entry path escapes the archive.", 400)
+    return path
+
+
+def _oversized_archive_reason(size: Optional[int]) -> str:
+    """Notice for a TAR archive beyond the inspection budget."""
+    limit_mb = MAX_TAR_BYTES // 1048576
+    if size:
+        return (
+            f"TAR archive is {human_size(size)} — beyond the {limit_mb} MB "
+            "inspection limit. Download the original to inspect it locally."
+        )
+    return (
+        f"TAR archive exceeds the {limit_mb} MB inspection limit. "
+        "Download the original to inspect it locally."
+    )
+
+
+def _tar_members(raw: bytes) -> List[tarfile.TarInfo]:
+    """Regular-file members of an in-memory TAR (plain, gzip, bzip2 or xz)."""
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as archive:
+        return [info for info in archive.getmembers() if info.isfile()]
+
+
+def _preview_tar(url: str, filename: str) -> Dict[str, Any]:
+    """List a remote TAR archive under the 25 MB inspection budget.
+
+    Unlike ZIP there is no central directory to range-read: the archive is
+    streamed once and expanded from memory (never written to disk), which is why
+    a 25 MB ceiling exists. The payload is the ZIP listing payload — same
+    ``kind``, same rows, same member preview — so the overlay renders it with the
+    very same table, filter and breadcrumb.
+    """
+    size = _remote_file_size(url)
+    if size and size > MAX_TAR_BYTES:
+        return {
+            "kind": "unsupported",
+            "reason": _oversized_archive_reason(size),
+            "archive_bytes": size,
+        }
+    raw, truncated = _fetch_bytes(url, MAX_TAR_BYTES)
+    if truncated:
+        return {
+            "kind": "unsupported",
+            "reason": _oversized_archive_reason(size),
+            "archive_bytes": size or MAX_TAR_BYTES,
+        }
+    try:
+        members = _tar_members(raw)
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        logger.info("TAR preview failed for %s: %s", url, exc)
+        return {"kind": "unsupported", "reason": BAD_TAR_REASON}
+    return {
+        "kind": "zip",
+        "archive_format": file_extension(filename).lstrip(".") or "tar",
+        "entry_count": len(members),
+        "entries": [
+            _archive_entry(info.name, int(info.size))
+            for info in members[:MAX_ZIP_ENTRIES]
+        ],
+    }
+
+
+def _read_tar_member(raw: bytes, member_path: str, limit: int) -> bytes:
+    """Bytes of one TAR member, capped at ``limit + 1`` to detect truncation."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as archive:
+            member = archive.getmember(member_path)
+            if not member.isfile():
+                raise PreviewError("Archive entry not found or is a directory.", 404)
+            if member.size > MAX_ZIP_MEMBER_BYTES:
+                raise PreviewError(
+                    "File inside archive is too large to preview in the browser.",
+                    413,
+                )
+            handle = archive.extractfile(member)
+            return handle.read(limit + 1) if handle else b""
+    except KeyError as exc:
+        raise PreviewError(
+            "Archive entry not found or is a directory.", 404
+        ) from exc
+
+
+def _member_unsupported_reason(kind: str, name: str) -> str:
+    """Reason for a member that is never opened from inside another archive."""
+    if kind == "video":
+        return INNER_VIDEO_REASON
+    if kind in ("zip", "tar"):
+        return ARCHIVE_UNSUPPORTED_REASON
+    return _unsupported_reason(name)
+
+
+def _preview_tar_member(url: str, inner: str) -> Dict[str, Any]:
+    """Render one file stored inside a remote TAR archive."""
+    member_path = _validate_member_path(inner)
+    kind, limit = resolve_preview_spec(member_path)
+    if kind in ("unsupported", "zip", "tar", "video"):
+        return {
+            "kind": "unsupported",
+            "reason": _member_unsupported_reason(kind, member_path),
+            "inner_path": member_path,
+        }
+
+    size = _remote_file_size(url)
+    if size and size > MAX_TAR_BYTES:
+        return {
+            "kind": "unsupported",
+            "reason": _oversized_archive_reason(size),
+            "inner_path": member_path,
+            "archive_bytes": size,
+        }
+    raw, truncated = _fetch_bytes(url, MAX_TAR_BYTES)
+    if truncated:
+        return {
+            "kind": "unsupported",
+            "reason": _oversized_archive_reason(size),
+            "inner_path": member_path,
+        }
+    try:
+        member_raw = _read_tar_member(raw, member_path, limit)
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        logger.info("TAR member preview failed for %s (%s): %s", url, inner, exc)
+        return {
+            "kind": "unsupported",
+            "reason": BAD_TAR_REASON,
+            "inner_path": member_path,
+        }
+
+    payload = _render_member_payload(
+        kind, member_raw[:limit], len(member_raw) > limit, limit, member_path
+    )
+    payload["inner_path"] = member_path
+    return payload
+
+
+def _render_member_payload(
+    kind: str, raw: bytes, truncated: bool, limit: int, inner: str
+) -> Dict[str, Any]:
+    """Render one archive member's bytes exactly like a direct download would.
+
+    ZIP and TAR members share this tail: images and PDFs are base64-inlined (an
+    inner URL cannot be hot-linked), everything else goes through the same
+    registry parser as a standalone file.
+    """
+    if kind == "image":
+        if truncated:
+            return {
+                "kind": "unsupported",
+                "reason": "Image inside archive is too large to preview.",
+            }
+        mime = IMAGE_MIME_TYPES.get(file_extension(inner), "application/octet-stream")
+        return {
+            "kind": "image",
+            "image_url": f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}",
+            "from_zip": True,
+        }
+    if kind == "pdf":
+        if truncated:
+            return {
+                "kind": "unsupported",
+                "reason": "PDF inside archive is too large to preview.",
+            }
+        return {
+            "kind": "pdf",
+            "pdf_base64": base64.b64encode(raw).decode("ascii"),
+            "from_zip": True,
+        }
+    return _build_preview_payload(_render_bytes(kind, raw, truncated, inner), limit)
 
 
 def _preview_zip_member(url: str, inner: str) -> Dict[str, Any]:
@@ -955,14 +1980,14 @@ def _preview_zip_member(url: str, inner: str) -> Dict[str, Any]:
     if inner.endswith("/"):
         raise PreviewError("Archive entry not found or is a directory.", 404)
     kind, limit = resolve_preview_spec(inner)
-    if kind in ("unsupported", "zip"):
+    if kind in ("unsupported", "zip", "tar", "video"):
         return {
             "kind": "unsupported",
-            "reason": _unsupported_reason(inner),
+            "reason": _member_unsupported_reason(kind, inner),
             "inner_path": inner,
         }
 
-    size = _remote_zip_size(url)
+    size = _remote_file_size(url)
     if not size:
         return {
             "kind": "unsupported",
@@ -998,37 +2023,9 @@ def _preview_zip_member(url: str, inner: str) -> Dict[str, Any]:
             "inner_path": inner,
         }
 
-    truncated = len(raw) > limit
-    raw = raw[:limit]
-    if kind == "image":
-        if truncated:
-            return {
-                "kind": "unsupported",
-                "reason": "Image inside archive is too large to preview.",
-                "inner_path": inner,
-            }
-        mime = IMAGE_MIME_TYPES.get(file_extension(inner), "application/octet-stream")
-        payload: Dict[str, Any] = {
-            "kind": "image",
-            "image_url": f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}",
-            "from_zip": True,
-        }
-    elif kind == "pdf":
-        if truncated:
-            return {
-                "kind": "unsupported",
-                "reason": "PDF inside archive is too large to preview.",
-                "inner_path": inner,
-            }
-        payload = {
-            "kind": "pdf",
-            "pdf_base64": base64.b64encode(raw).decode("ascii"),
-            "from_zip": True,
-        }
-    else:
-        payload = _build_preview_payload(
-            _render_bytes(kind, raw, truncated, inner), limit
-        )
+    payload = _render_member_payload(
+        kind, raw[:limit], len(raw) > limit, limit, inner
+    )
     payload["inner_path"] = inner
     return payload
 
@@ -1039,14 +2036,17 @@ def _preview_zip_member(url: str, inner: str) -> Dict[str, Any]:
 def build_preview(url: Any, name: Any = "", inner: Any = "") -> Dict[str, Any]:
     """Classify one remote file through ``PREVIEW_REGISTRY`` and preview it.
 
-    ``inner`` names a file stored inside a ``.zip`` archive: the archive URL is
-    the one validated against the allow-list, and only that member is read.
+    ``inner`` names a file stored inside an archive: the archive URL is the one
+    validated against the allow-list, and only that member is read. ZIP archives
+    use HTTP range requests, TAR archives are streamed once under a 25 MB budget.
     """
     target = validate_preview_url(url)
     filename = str(name or "").strip() or urlsplit(target).path.rsplit("/", 1)[-1]
     inner_path = str(inner or "").strip()
     if inner_path:
         logger.debug("Preview member %s of %s", inner_path, filename)
+        if resolve_preview_spec(filename)[0] == "tar":
+            return _preview_tar_member(target, inner_path)
         return _preview_zip_member(target, inner_path)
 
     kind, limit = resolve_preview_spec(filename)
@@ -1056,8 +2056,20 @@ def build_preview(url: Any, name: Any = "", inner: Any = "") -> Dict[str, Any]:
         return _preview_bytes(target, kind, limit, filename)
     if kind == "zip":
         return _preview_zip(target)
+    if kind == "tar":
+        return _preview_tar(target, filename)
     if kind == "image":
         return {"kind": "image", "image_url": target}
+    if kind == "tiff":
+        return _preview_tiff(target)
+    if kind == "video":
+        # Hot-linked: the browser streams the payload from the repository host,
+        # so no backend byte budget applies to a multi-gigabyte video.
+        return {
+            "kind": "video",
+            "video_url": target,
+            "mime": VIDEO_MIME_TYPES.get(file_extension(filename), "video/mp4"),
+        }
     if kind == "pdf":
         return _preview_pdf(target)
     return {"kind": "unsupported", "reason": _unsupported_reason(filename)}

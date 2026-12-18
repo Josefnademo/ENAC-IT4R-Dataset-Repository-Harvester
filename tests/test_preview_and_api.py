@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import io
 import json
+import struct
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -12,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -23,15 +26,20 @@ from backend import storage as storage_module
 from backend.models import HarvestRecord
 from backend.preview import (
     ARCHIVE_UNSUPPORTED_REASON,
+    MAX_GEOJSON_BYTES,
+    MAX_GEOJSON_FEATURES,
     MAX_INNER_PDF_BYTES,
     MAX_INNER_XLSX_BYTES,
+    MAX_TAR_BYTES,
     STRUCTURED_BYTE_LIMIT,
     TABULAR_BYTE_LIMIT,
     TEXT_BYTE_LIMIT,
+    TIFF_HEADER_PREFIX_BYTES,
     PreviewError,
     _parse_notebook_bytes,
     _parse_structured_bytes,
     _parse_table_bytes,
+    _parse_tiff_bytes,
     _parse_xlsx_bytes,
     build_preview,
     resolve_preview_spec,
@@ -65,8 +73,17 @@ def _local_zip(payload):
 
     return mock.patch.multiple(
         preview,
-        _remote_zip_size=mock.Mock(return_value=len(payload)),
+        _remote_file_size=mock.Mock(return_value=len(payload)),
         _HttpRangeFile=fake_range_file,
+    )
+
+
+def _local_archive(payload):
+    """Serve an in-memory TAR: no Range plumbing, one bounded streamed read."""
+    return mock.patch.multiple(
+        preview,
+        _remote_file_size=mock.Mock(return_value=len(payload)),
+        _fetch_bytes=mock.Mock(return_value=(payload, False)),
     )
 
 
@@ -210,9 +227,24 @@ class PreviewValidationTests(unittest.TestCase):
             "data.tsv": ("table", TABULAR_BYTE_LIMIT),
             "measurements.xlsx": ("xlsx", MAX_INNER_XLSX_BYTES),
             "analysis.ipynb": ("notebook", STRUCTURED_BYTE_LIMIT),
-            "meta.json": ("structured", STRUCTURED_BYTE_LIMIT),
-            "map.geojson": ("structured", STRUCTURED_BYTE_LIMIT),
+            "meta.json": ("structured", MAX_GEOJSON_BYTES),
+            "map.geojson": ("structured", MAX_GEOJSON_BYTES),
             "archive.zip": ("zip", 0),
+            # TAR archives are inspected whole under their own budget.
+            "bundle.tar": ("tar", 0),
+            "bundle.tar.gz": ("tar", 0),
+            "bundle.tgz": ("tar", 0),
+            "bundle.tar.bz2": ("tar", 0),
+            "bundle.tbz2": ("tar", 0),
+            "bundle.tar.xz": ("tar", 0),
+            "bundle.txz": ("tar", 0),
+            # Scientific rasters and media.
+            "scene.tif": ("tiff", preview.MAX_TIFF_INLINE_BYTES),
+            "scene.tiff": ("tiff", preview.MAX_TIFF_INLINE_BYTES),
+            "anim.gif": ("image", preview.MAX_INNER_IMAGE_BYTES),
+            "clip.mp4": ("video", 0),
+            "clip.webm": ("video", 0),
+            "clip.mov": ("video", 0),
             "Makefile": ("text", TEXT_BYTE_LIMIT),
             "docs/LICENSE": ("text", TEXT_BYTE_LIMIT),
             "Dockerfile": ("text", TEXT_BYTE_LIMIT),
@@ -224,6 +256,25 @@ class PreviewValidationTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(resolve_preview_spec(name), expected)
 
+    def test_scientific_and_scripting_extensions_are_text(self) -> None:
+        """Citation files, instrument dumps and scripting sources all read as text."""
+        for name in (
+            "CITATION.cff",
+            "analysis.Rmd",
+            "Program.cs",
+            "pipeline.groovy",
+            "run.tcl",
+            "macro.ijm",
+            "trajectory.xyz",
+            "release.sha256",
+            "Makefile.in",
+            "failed.errors",
+            "structure.cif",
+            "protein.pdb",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(resolve_preview_spec(name), ("text", TEXT_BYTE_LIMIT))
+
     def test_supported_preview_extensions(self) -> None:
         extensions = supported_preview_extensions()
         for token in (
@@ -234,6 +285,19 @@ class PreviewValidationTests(unittest.TestCase):
             ".xlsx",
             ".ipynb",
             ".zip",
+            ".tar.gz",
+            ".tgz",
+            ".tar.bz2",
+            ".tar.xz",
+            ".tif",
+            ".tiff",
+            ".gif",
+            ".mp4",
+            ".webm",
+            ".mov",
+            ".cff",
+            ".cif",
+            ".pdb",
             "makefile",
             "license",
         ):
@@ -439,6 +503,8 @@ class ZipMemberTests(unittest.TestCase):
         by_name = {entry["name"]: entry for entry in payload["entries"]}
         self.assertEqual(by_name["code/plot.py"]["ext"], ".py")
         self.assertTrue(by_name["code/plot.py"]["size_human"])
+        self.assertTrue(by_name["code/plot.py"]["previewable"])
+        self.assertFalse(by_name["archives/nested.zip"]["previewable"])
 
     def test_csv_member_is_parsed_as_table(self) -> None:
         with _local_zip(self.payload):
@@ -519,7 +585,7 @@ class ZipMemberTests(unittest.TestCase):
         for inner in ("archives/nested.zip", "archives/raw.tar.gz"):
             with self.subTest(inner=inner), _local_zip(self.payload):
                 payload = build_preview(ZIP_URL, "FigureData.zip", inner=inner)
-                preview._remote_zip_size.assert_not_called()
+                preview._remote_file_size.assert_not_called()
             self.assertEqual(payload["kind"], "unsupported")
             self.assertEqual(payload["reason"], ARCHIVE_UNSUPPORTED_REASON)
 
@@ -538,7 +604,7 @@ class ZipMemberTests(unittest.TestCase):
     def test_unsupported_member_never_opens_the_archive(self) -> None:
         with _local_zip(self.payload):
             payload = build_preview(ZIP_URL, "FigureData.zip", inner="model.nc")
-            preview._remote_zip_size.assert_not_called()
+            preview._remote_file_size.assert_not_called()
         self.assertEqual(payload["kind"], "unsupported")
         self.assertEqual(payload["inner_path"], "model.nc")
 
@@ -639,7 +705,8 @@ class DirectPreviewTests(unittest.TestCase):
         self.assertIn("# Field survey", notebook["content"])
 
     def test_direct_archives_are_reported_without_fetching(self) -> None:
-        for name in ("bundle.tar.gz", "bundle.tgz", "bundle.rar", "bundle.7z"):
+        """Formats with no readable member table are never downloaded."""
+        for name in ("bundle.rar", "bundle.7z", "bundle.xz"):
             with self.subTest(name=name), mock.patch.object(
                 preview, "_fetch_bytes"
             ) as fetch:
@@ -704,7 +771,7 @@ class PreviewBudgetMetadataTests(unittest.TestCase):
         self.assertEqual(payload["kind"], "text")
         self.assertTrue(payload["truncated"])
         self.assertTrue(payload["geojson_truncated"])
-        self.assertEqual(payload["byte_limit"], STRUCTURED_BYTE_LIMIT)
+        self.assertEqual(payload["byte_limit"], MAX_GEOJSON_BYTES)
 
     def test_truncated_json_is_not_flagged_as_geojson(self) -> None:
         json_url = "https://zenodo.org/api/records/1/files/meta.json"
@@ -846,6 +913,9 @@ class ApiServerTests(unittest.TestCase):
         self.assertEqual(data["items"][0]["title"], _record().title)
         self.assertIn(".pdf", data["preview_extensions"])
         self.assertIn("makefile", data["preview_extensions"])
+        # The overlay's clickability comes from this list: new formats must ship.
+        for token in (".tar.gz", ".tbz2", ".txz", ".tif", ".gif", ".mp4", ".cif"):
+            self.assertIn(token, data["preview_extensions"])
 
         status, filters = self._get("/api/filters")
         self.assertEqual(status, 200)
@@ -926,6 +996,667 @@ class ApiServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload["canonical_id"], "10.5281/zenodo.1")
         self.assertEqual(payload["file_summary"]["entries"][0]["key"], "a.csv")
+
+
+def _tar_bytes(files, mode="w:gz"):
+    """Build a real in-memory TAR archive the previewer can stream."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode=mode) as archive:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mtime = 0
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def _packbits_encode(data):
+    """Literal-run PackBits stream: enough to exercise the decoder."""
+    out = bytearray()
+    for start in range(0, len(data), 128):
+        chunk = data[start:start + 128]
+        out.append(len(chunk) - 1)
+        out.extend(chunk)
+    return bytes(out)
+
+
+def _tiff_bytes(
+    pixels,
+    width,
+    height,
+    bits=(8, 8, 8),
+    compression=1,
+    photometric=2,
+    extra_tags=(),
+):
+    """Hand-build a little-endian TIFF with one strip of ``pixels``."""
+    endian = "<"
+    channels = len(bits)
+    if compression == 1:
+        strip = pixels
+    elif compression == 32773:
+        strip = _packbits_encode(pixels)
+    else:
+        strip = zlib.compress(pixels)
+    tags = [
+        (256, 4, [width]),
+        (257, 4, [height]),
+        (258, 3, list(bits)),
+        (259, 3, [compression]),
+        (262, 3, [photometric]),
+        (273, 4, [0]),
+        (277, 3, [channels]),
+        (278, 4, [height]),
+        (279, 4, [len(strip)]),
+        (284, 3, [1]),
+    ]
+    tags.extend(extra_tags)
+    tags.sort(key=lambda entry: entry[0])
+
+    ifd_size = 2 + 12 * len(tags) + 4
+    extra = bytearray()
+    entries = bytearray()
+    strip_position = 0
+    for position, (tag, field_type, values) in enumerate(tags):
+        if tag == 273:
+            strip_position = position
+        code = {3: "H", 4: "I", 12: "d"}[field_type]
+        raw = struct.pack(endian + code * len(values), *values)
+        if len(raw) <= 4:
+            value_bytes = raw.ljust(4, b"\x00")
+        else:
+            value_bytes = struct.pack(endian + "I", 8 + ifd_size + len(extra))
+            extra.extend(raw)
+            if len(extra) % 2:
+                extra.append(0)
+        entries.extend(struct.pack(endian + "HHI", tag, field_type, len(values)))
+        entries.extend(value_bytes)
+
+    strip_offset = 8 + ifd_size + len(extra)
+    entries[strip_position * 12 + 8:strip_position * 12 + 12] = struct.pack(
+        endian + "I", strip_offset
+    )
+    header = b"II" + struct.pack(endian + "HI", 42, 8)
+    ifd = struct.pack(endian + "H", len(tags)) + bytes(entries) + struct.pack(
+        endian + "I", 0
+    )
+    return header + ifd + bytes(extra) + strip
+
+
+def _png_raster(payload):
+    """Decode the PNG data URI of a TIFF payload into ``(w, h, type, rows)``."""
+    encoded = payload["image_url"].split(",", 1)[1]
+    raw = base64.b64decode(encoded)
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise AssertionError("payload is not a PNG")
+    width, height, _depth, colour_type = struct.unpack(">IIBB", raw[16:26])
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}[colour_type]
+    idat = b""
+    index = 8
+    while index < len(raw):
+        length = struct.unpack(">I", raw[index:index + 4])[0]
+        tag = raw[index + 4:index + 8]
+        if tag == b"IDAT":
+            idat += raw[index + 8:index + 8 + length]
+        index += 12 + length
+    data = zlib.decompress(idat)
+    stride = width * channels
+    rows = [
+        data[row * (stride + 1) + 1:(row + 1) * (stride + 1)] for row in range(height)
+    ]
+    return width, height, colour_type, rows
+
+
+class TarArchiveTests(unittest.TestCase):
+    """TAR listing and member extraction: same payload as ZIP, no Range reads."""
+
+    TAR_URL = "https://zenodo.org/api/records/1/files/study.tar.gz"
+    FILES = {
+        "study/data.csv": b"site,pH\nA,7.1\nB,6.8\n",
+        #: GeoJSON stored under a plain ``.json`` name must still reach the map.
+        "study/sites.json": (
+            b'{"type": "FeatureCollection", "features": [{"type": "Feature"}]}'
+        ),
+        "code/plot.py": b"print('tar')\n",
+        "docs/notes.md": b"# Notes\n",
+        "media/clip.mp4": b"\x00\x00\x00\x18ftypmp42",
+        "archives/nested.tar.gz": b"\x1f\x8b\x08\x00fake gzip bytes",
+        "scan/field.tif": b"II*\x00",
+    }
+
+    def setUp(self) -> None:
+        self.payload = _tar_bytes(self.FILES)
+
+    def test_directory_listing_reuses_the_zip_payload(self) -> None:
+        with _local_archive(self.payload):
+            payload = build_preview(self.TAR_URL, "study.tar.gz")
+        self.assertEqual(payload["kind"], "zip")
+        self.assertEqual(payload["archive_format"], "tar.gz")
+        self.assertEqual(payload["entry_count"], len(self.FILES))
+        by_name = {entry["name"]: entry for entry in payload["entries"]}
+        self.assertIn("study/data.csv", by_name)
+        self.assertEqual(by_name["code/plot.py"]["ext"], ".py")
+        self.assertTrue(by_name["code/plot.py"]["size_human"])
+        self.assertTrue(by_name["code/plot.py"]["previewable"])
+        self.assertFalse(by_name["archives/nested.tar.gz"]["previewable"])
+
+    def test_csv_member_is_parsed_as_table(self) -> None:
+        with _local_archive(self.payload):
+            payload = build_preview(
+                self.TAR_URL, "study.tar.gz", inner="study/data.csv"
+            )
+        self.assertEqual(payload["kind"], "table")
+        self.assertEqual(payload["columns"], ["site", "pH"])
+        self.assertEqual(payload["rows"], [["A", "7.1"], ["B", "6.8"]])
+        self.assertEqual(payload["inner_path"], "study/data.csv")
+
+    def test_json_member_with_a_feature_collection_renders_a_map(self) -> None:
+        with _local_archive(self.payload):
+            payload = build_preview(
+                self.TAR_URL, "study.tar.gz", inner="study/sites.json"
+            )
+        self.assertEqual(payload["kind"], "geojson")
+        self.assertEqual(payload["geojson"]["type"], "FeatureCollection")
+        self.assertEqual(payload["inner_path"], "study/sites.json")
+
+    def test_text_member_is_rendered(self) -> None:
+        with _local_archive(self.payload):
+            payload = build_preview(
+                self.TAR_URL, "study.tar.gz", inner="code/plot.py"
+            )
+        self.assertEqual(payload["kind"], "text")
+        self.assertIn("print('tar')", payload["content"])
+
+    def test_missing_member_is_404(self) -> None:
+        with _local_archive(self.payload):
+            with self.assertRaises(PreviewError) as ctx:
+                build_preview(self.TAR_URL, "study.tar.gz", inner="study/missing.csv")
+        self.assertEqual(ctx.exception.status, 404)
+
+    def test_path_traversal_is_rejected(self) -> None:
+        for inner in ("../secret.csv", "/etc/passwd", "study/../../secret.csv"):
+            with self.subTest(inner=inner), mock.patch.object(
+                preview, "_fetch_bytes"
+            ) as fetch:
+                with self.assertRaises(PreviewError) as ctx:
+                    build_preview(self.TAR_URL, "study.tar.gz", inner=inner)
+                fetch.assert_not_called()
+            self.assertEqual(ctx.exception.status, 400)
+
+    def test_nested_archive_member_is_never_opened(self) -> None:
+        with mock.patch.object(preview, "_fetch_bytes") as fetch:
+            payload = build_preview(
+                self.TAR_URL, "study.tar.gz", inner="archives/nested.tar.gz"
+            )
+            fetch.assert_not_called()
+        self.assertEqual(payload["kind"], "unsupported")
+        self.assertEqual(payload["reason"], ARCHIVE_UNSUPPORTED_REASON)
+
+    def test_video_member_explains_the_direct_url_requirement(self) -> None:
+        with mock.patch.object(preview, "_fetch_bytes") as fetch:
+            payload = build_preview(
+                self.TAR_URL, "study.tar.gz", inner="media/clip.mp4"
+            )
+            fetch.assert_not_called()
+        self.assertEqual(payload["kind"], "unsupported")
+        self.assertIn("streams from the repository host", payload["reason"])
+
+    def test_oversized_archive_reports_its_size_without_fetching(self) -> None:
+        oversized = MAX_TAR_BYTES * 3
+        with mock.patch.object(
+            preview, "_remote_file_size", return_value=oversized
+        ), mock.patch.object(preview, "_fetch_bytes") as fetch:
+            payload = build_preview(self.TAR_URL, "study.tar.gz")
+            fetch.assert_not_called()
+        self.assertEqual(payload["kind"], "unsupported")
+        self.assertIn("25 MB", payload["reason"])
+        self.assertEqual(payload["archive_bytes"], oversized)
+
+    def test_truncated_download_reports_the_limit(self) -> None:
+        with mock.patch.multiple(
+            preview,
+            _remote_file_size=mock.Mock(return_value=None),
+            _fetch_bytes=mock.Mock(return_value=(self.payload, True)),
+        ):
+            payload = build_preview(self.TAR_URL, "study.tar.gz")
+        self.assertEqual(payload["kind"], "unsupported")
+        self.assertIn("inspection limit", payload["reason"])
+
+    def test_damaged_archive_reports_a_reason(self) -> None:
+        with _local_archive(b"not a tar at all"):
+            payload = build_preview(self.TAR_URL, "study.tar.gz")
+        self.assertEqual(payload["kind"], "unsupported")
+        self.assertIn("TAR", payload["reason"])
+
+
+class TiffPreviewTests(unittest.TestCase):
+    """Pure-Python TIFF decoding: header card plus a PNG data URI."""
+
+    TIFF_URL = "https://zenodo.org/api/records/1/files/scan.tif"
+
+    def test_8bit_rgb_uncompressed_becomes_a_png(self) -> None:
+        pixels = bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0])
+        payload = _parse_tiff_bytes(_tiff_bytes(pixels, 2, 2))
+        self.assertEqual(payload["kind"], "tiff")
+        metadata = payload["metadata"]
+        self.assertEqual((metadata["width"], metadata["height"]), (2, 2))
+        self.assertEqual(metadata["bit_depth"], 8)
+        self.assertEqual(metadata["channels"], 3)
+        self.assertEqual(metadata["compression"], "uncompressed")
+        self.assertFalse(metadata["geotiff"])
+        width, height, colour_type, rows = _png_raster(payload)
+        self.assertEqual((width, height, colour_type), (2, 2, 2))
+        self.assertEqual(rows[0], bytes([255, 0, 0, 0, 255, 0]))
+        self.assertEqual(rows[1], bytes([0, 0, 255, 255, 255, 0]))
+
+    def test_16bit_grayscale_deflate_is_normalised(self) -> None:
+        values = struct.pack("<6H", 1000, 1000, 5000, 5000, 3000, 3000)
+        raw = _tiff_bytes(values, 3, 2, bits=(16,), compression=8, photometric=1)
+        payload = _parse_tiff_bytes(raw)
+        self.assertEqual(payload["metadata"]["bit_depth"], 16)
+        self.assertEqual(payload["metadata"]["compression"], "Deflate")
+        self.assertIn("normalised", payload["note"])
+        width, height, colour_type, rows = _png_raster(payload)
+        self.assertEqual((width, height, colour_type), (3, 2, 0))
+        self.assertEqual(list(rows[0]), [0, 0, 255])
+        self.assertEqual(list(rows[1]), [255, 128, 128])
+
+    def test_packbits_strip_is_decoded(self) -> None:
+        pixels = bytes([10, 20, 30, 40, 50, 60])
+        raw = _tiff_bytes(pixels, 3, 2, bits=(8,), compression=32773, photometric=1)
+        payload = _parse_tiff_bytes(raw)
+        self.assertEqual(payload["metadata"]["compression"], "PackBits")
+        _width, _height, _type, rows = _png_raster(payload)
+        self.assertEqual(list(rows[0]), [10, 20, 30])
+
+    def test_white_is_zero_is_inverted(self) -> None:
+        raw = _tiff_bytes(bytes([0, 255]), 2, 1, bits=(8,), photometric=0)
+        payload = _parse_tiff_bytes(raw)
+        self.assertIn("inverted", payload["note"])
+        _width, _height, _type, rows = _png_raster(payload)
+        self.assertEqual(list(rows[0]), [255, 0])
+
+    def test_geotiff_tags_reach_the_metadata_card(self) -> None:
+        geo_keys = (1, 1, 0, 4, 3072, 0, 1, 2056)
+        raw = _tiff_bytes(
+            bytes([1, 2, 3, 4]),
+            2,
+            2,
+            bits=(8,),
+            photometric=1,
+            extra_tags=(
+                (33550, 12, [25.0, 25.0, 0.0]),
+                (33922, 12, [0.0, 0.0, 0.0, 2600000.0, 1200000.0, 0.0]),
+                (34735, 3, list(geo_keys)),
+            ),
+        )
+        metadata = _parse_tiff_bytes(raw)["metadata"]
+        self.assertTrue(metadata["geotiff"])
+        self.assertEqual(metadata["epsg"], 2056)
+        self.assertEqual(metadata["pixel_scale"], [25.0, 25.0, 0.0])
+        self.assertEqual(metadata["tiepoint"][3:5], [2600000.0, 1200000.0])
+
+
+    def test_unsupported_compression_keeps_the_header_card(self) -> None:
+        """LZW cannot be expanded with ``zlib``: the metadata must still show."""
+        raw = _tiff_bytes(bytes([1, 2, 3, 4]), 2, 2, bits=(8,), compression=5)
+        payload = _parse_tiff_bytes(raw)
+        self.assertEqual(payload["kind"], "tiff")
+        self.assertNotIn("image_url", payload)
+        self.assertEqual(payload["metadata"]["compression"], "LZW")
+        self.assertIn("LZW compression", payload["reason"])
+        self.assertIn("download the original", payload["reason"])
+
+    def test_palette_photometric_keeps_the_header_card(self) -> None:
+        """Indexed colours need a palette lookup, not an intensity stretch."""
+        raw = _tiff_bytes(bytes([0, 1, 2, 3]), 2, 2, bits=(8,), photometric=3)
+        payload = _parse_tiff_bytes(raw)
+        self.assertNotIn("image_url", payload)
+        self.assertEqual(payload["metadata"]["photometric"], "Palette")
+        self.assertIn("colour-mapping", payload["reason"])
+
+    def test_direct_tiff_is_decoded_through_the_shared_fetcher(self) -> None:
+        raw = _tiff_bytes(bytes([9, 9, 9, 9]), 2, 2, bits=(8,), photometric=1)
+        fetch = mock.Mock(return_value=(raw, False))
+        with mock.patch.multiple(
+            preview,
+            _remote_file_size=mock.Mock(return_value=None),
+            _fetch_bytes=fetch,
+        ):
+            payload = build_preview(self.TIFF_URL, "scan.tif")
+        self.assertEqual(payload["kind"], "tiff")
+        self.assertTrue(payload["image_url"].startswith("data:image/png;base64,"))
+        fetch.assert_called_once_with(self.TIFF_URL, preview.MAX_TIFF_INLINE_BYTES)
+
+    def test_oversized_tiff_reads_only_its_header(self) -> None:
+        raw = _tiff_bytes(bytes([1, 2, 3, 4]), 2, 2, bits=(8,), photometric=1)
+        huge = preview.MAX_TIFF_INLINE_BYTES * 8
+        fetch = mock.Mock(return_value=(raw, True))
+        with mock.patch.multiple(
+            preview,
+            _remote_file_size=mock.Mock(return_value=huge),
+            _fetch_bytes=fetch,
+        ):
+            payload = build_preview(self.TIFF_URL, "scan.tif")
+        fetch.assert_called_once_with(self.TIFF_URL, TIFF_HEADER_PREFIX_BYTES)
+        self.assertEqual(payload["kind"], "tiff")
+        self.assertEqual(payload["metadata"]["width"], 2)
+        self.assertEqual(payload["file_bytes"], huge)
+
+    def test_non_tiff_bytes_report_the_header_error(self) -> None:
+        payload = _parse_tiff_bytes(b"II*\x00" + b"\xff" * 4)
+        self.assertEqual(payload["kind"], "unsupported")
+        self.assertIn("TIFF", payload["reason"])
+
+    def test_tiff_member_inside_a_zip_is_decoded(self) -> None:
+        files = {
+            "rasters/field.tif": _tiff_bytes(
+                bytes([5, 5, 5, 5]), 2, 2, bits=(8,), photometric=1
+            )
+        }
+        with _local_zip(_zip_bytes(files)):
+            payload = build_preview(
+                ZIP_URL, "FigureData.zip", inner="rasters/field.tif"
+            )
+        self.assertEqual(payload["kind"], "tiff")
+        self.assertEqual(payload["metadata"]["width"], 2)
+        self.assertEqual(payload["inner_path"], "rasters/field.tif")
+
+
+class MediaPreviewTests(unittest.TestCase):
+    """Video is hot-linked, GIF joins the image family, no payload is fetched."""
+
+    def test_video_is_hot_linked_without_a_backend_fetch(self) -> None:
+        url = "https://zenodo.org/api/records/1/files/drone.mp4"
+        with mock.patch.object(preview, "_fetch_bytes") as fetch:
+            payload = build_preview(url, "drone.mp4")
+            fetch.assert_not_called()
+        self.assertEqual(
+            payload,
+            {"kind": "video", "video_url": url, "mime": "video/mp4"},
+        )
+
+    def test_webm_and_mov_carry_their_mime_type(self) -> None:
+        cases = {
+            "clip.webm": "video/webm",
+            "clip.mov": "video/quicktime",
+        }
+        for name, mime in cases.items():
+            url = f"https://zenodo.org/api/records/1/files/{name}"
+            with self.subTest(name=name), mock.patch.object(
+                preview, "_fetch_bytes"
+            ) as fetch:
+                payload = build_preview(url, name)
+                fetch.assert_not_called()
+            self.assertEqual(payload["kind"], "video")
+            self.assertEqual(payload["mime"], mime)
+
+    def test_gif_is_hot_linked_like_other_images(self) -> None:
+        url = "https://zenodo.org/api/records/1/files/timeline.gif"
+        payload = build_preview(url, "timeline.gif")
+        self.assertEqual(payload, {"kind": "image", "image_url": url})
+
+    def test_gif_member_inside_a_zip_becomes_a_data_uri(self) -> None:
+        raw = b"GIF89a" + b"\x00" * 8
+        with _local_zip(_zip_bytes({"anim/timeline.gif": raw})):
+            payload = build_preview(
+                ZIP_URL, "FigureData.zip", inner="anim/timeline.gif"
+            )
+        self.assertEqual(payload["kind"], "image")
+        self.assertTrue(payload["image_url"].startswith("data:image/gif;base64,"))
+        self.assertTrue(payload["from_zip"])
+
+
+class GeojsonMapTests(unittest.TestCase):
+    """Swiss CRS reprojection and FeatureCollection sampling."""
+
+    @staticmethod
+    def _point(x, y):
+        return json.dumps(
+            {
+                "type": "FeatureCollection",
+                "features": [
+                    {
+                        "type": "Feature",
+                        "geometry": {"type": "Point", "coordinates": [x, y]},
+                        "properties": {"name": "Bern"},
+                    }
+                ],
+            }
+        ).encode("utf-8")
+
+    def test_lv95_is_transformed_to_wgs84(self) -> None:
+        payload = _parse_structured_bytes(
+            self._point(2600000, 1200000), False, ".geojson"
+        )
+        coordinates = payload["geojson"]["features"][0]["geometry"]["coordinates"]
+        self.assertAlmostEqual(coordinates[0], 7.4386, places=3)
+        self.assertAlmostEqual(coordinates[1], 46.9511, places=3)
+        self.assertEqual(payload["reprojected_from"], ["EPSG:2056"])
+
+    def test_lv03_is_transformed_to_wgs84(self) -> None:
+        payload = _parse_structured_bytes(
+            self._point(600000, 200000), False, ".geojson"
+        )
+        coordinates = payload["geojson"]["features"][0]["geometry"]["coordinates"]
+        self.assertAlmostEqual(coordinates[0], 7.4386, places=3)
+        self.assertAlmostEqual(coordinates[1], 46.9511, places=3)
+        self.assertEqual(payload["reprojected_from"], ["EPSG:21781"])
+
+    def test_a_json_body_with_swiss_metres_is_reprojected_too(self) -> None:
+        payload = _parse_structured_bytes(
+            self._point(2600000, 1200000), False, ".json"
+        )
+        self.assertEqual(payload["kind"], "geojson")
+        self.assertEqual(payload["reprojected_from"], ["EPSG:2056"])
+
+    def test_wgs84_coordinates_are_left_untouched(self) -> None:
+        payload = _parse_structured_bytes(
+            self._point(7.4386, 46.9511), False, ".geojson"
+        )
+        coordinates = payload["geojson"]["features"][0]["geometry"]["coordinates"]
+        self.assertEqual(coordinates, [7.4386, 46.9511])
+        self.assertNotIn("reprojected_from", payload)
+
+    def test_nested_geometries_are_reprojected(self) -> None:
+        document = {
+            "type": "Feature",
+            "geometry": {
+                "type": "GeometryCollection",
+                "geometries": [
+                    {
+                        "type": "LineString",
+                        "coordinates": [[2600000, 1200000], [2600100, 1200100]],
+                    }
+                ],
+            },
+            "properties": {},
+        }
+        payload = _parse_structured_bytes(
+            json.dumps(document).encode("utf-8"), False, ".geojson"
+        )
+        line = payload["geojson"]["geometry"]["geometries"][0]["coordinates"]
+        self.assertAlmostEqual(line[0][0], 7.4386, places=3)
+        self.assertGreater(line[1][0], line[0][0])
+        self.assertGreater(line[1][1], line[0][1])
+
+    def test_feature_collection_is_sampled_at_the_cap(self) -> None:
+        total = preview.MAX_GEOJSON_FEATURES + 100
+        features = [
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [7.0, 46.0]},
+                "properties": {"index": index},
+            }
+            for index in range(total)
+        ]
+        payload = _parse_structured_bytes(
+            json.dumps({"type": "FeatureCollection", "features": features}).encode(),
+            False,
+            ".geojson",
+        )
+        self.assertEqual(payload["kind"], "geojson")
+        self.assertEqual(
+            len(payload["geojson"]["features"]), preview.MAX_GEOJSON_FEATURES
+        )
+        self.assertEqual(payload["feature_count"], total)
+        self.assertEqual(payload["features_shown"], preview.MAX_GEOJSON_FEATURES)
+
+    def test_oversized_geojson_prefix_is_streamed_into_a_map(self) -> None:
+        """A FeatureCollection cut at 5 MB still renders the features it contains."""
+        padding = "x" * 1700
+        features = [
+            {
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [7.0, 46.0]},
+                "properties": {"index": index, "note": padding},
+            }
+            for index in range(3000)
+        ]
+        document = (
+            '{"type": "FeatureCollection", "features": ['
+            + ",".join(json.dumps(feature) for feature in features)
+            + "]}"
+        ).encode("utf-8")
+        self.assertGreater(len(document), MAX_GEOJSON_BYTES)
+
+        payload = _parse_structured_bytes(
+            document[:MAX_GEOJSON_BYTES], True, ".geojson"
+        )
+        self.assertEqual(payload["kind"], "geojson")
+        self.assertNotIn("content", payload)
+        self.assertTrue(payload["truncated_preview"])
+        self.assertEqual(payload["features_shown"], MAX_GEOJSON_FEATURES)
+        self.assertEqual(len(payload["geojson"]["features"]), MAX_GEOJSON_FEATURES)
+        self.assertEqual(payload["geojson"]["features"][0]["properties"]["index"], 0)
+        self.assertEqual(
+            payload["geojson"]["features"][-1]["properties"]["index"],
+            MAX_GEOJSON_FEATURES - 1,
+        )
+
+    def test_truncated_geojson_reaches_the_map_through_build_preview(self) -> None:
+        prefix = (
+            b'{"type": "FeatureCollection", "features": ['
+            b'{"type": "Feature", "geometry": null, "properties": {"id": 1}},'
+            b'{"type": "Feature", "geometry": null, "properties": {"id": 2}},'
+            b'{"type": "Feature", "geom'
+        )
+        url = "https://zenodo.org/api/records/1/files/huge.geojson"
+        with mock.patch.object(preview, "_fetch_bytes", return_value=(prefix, True)):
+            payload = build_preview(url, "huge.geojson")
+        self.assertEqual(payload["kind"], "geojson")
+        self.assertTrue(payload["truncated_preview"])
+        self.assertEqual(payload["features_shown"], 2)
+        self.assertEqual(
+            [feature["properties"]["id"] for feature in payload["geojson"]["features"]],
+            [1, 2],
+        )
+
+    def test_truncated_json_that_is_not_a_collection_stays_text(self) -> None:
+        prefix = b'{"type": "dataset", "features": [{"id": 1}, {"id": 2},'
+        payload = _parse_structured_bytes(prefix, True, ".json")
+        self.assertEqual(payload["kind"], "text")
+        self.assertTrue(payload["truncated"])
+
+    def test_a_small_feature_collection_is_never_sampled(self) -> None:
+        payload = _parse_structured_bytes(
+            b'{"type": "FeatureCollection", "features": [{"type": "Feature"}]}',
+            False,
+            ".geojson",
+        )
+        self.assertNotIn("features_shown", payload)
+        self.assertNotIn("feature_count", payload)
+
+
+    def test_declared_british_grid_crs_is_not_mistaken_for_swiss_lv03(self) -> None:
+        """``[532949, 179188]`` hits the LV03 ranges but is British National Grid."""
+        document = {
+            "type": "FeatureCollection",
+            "crs": {
+                "type": "name",
+                "properties": {"name": "urn:ogc:def:crs:EPSG::27700"},
+            },
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [532949, 179188]},
+                    "properties": {"name": "London"},
+                }
+            ],
+        }
+        payload = _parse_structured_bytes(
+            json.dumps(document).encode("utf-8"), False, ".geojson"
+        )
+        self.assertEqual(payload["kind"], "geojson")
+        coordinates = payload["geojson"]["features"][0]["geometry"]["coordinates"]
+        self.assertEqual(coordinates, [532949, 179188])
+        self.assertNotIn("reprojected_from", payload)
+        self.assertIn("27700", payload["unsupported_crs"])
+
+    def test_declared_swiss_crs_still_transforms(self) -> None:
+        for crs_name in ("urn:ogc:def:crs:EPSG::2056", "CH1903+ / LV95"):
+            document = {
+                "type": "FeatureCollection",
+                "crs": {"type": "name", "properties": {"name": crs_name}},
+                "features": [
+                    {
+                        "type": "Feature",
+                        "geometry": {
+                            "type": "Point",
+                            "coordinates": [2600000, 1200000],
+                        },
+                        "properties": {},
+                    }
+                ],
+            }
+            with self.subTest(crs=crs_name):
+                payload = _parse_structured_bytes(
+                    json.dumps(document).encode("utf-8"), False, ".geojson"
+                )
+                coordinates = payload["geojson"]["features"][0]["geometry"][
+                    "coordinates"
+                ]
+                self.assertAlmostEqual(coordinates[0], 7.4386, places=3)
+                self.assertEqual(payload["reprojected_from"], ["EPSG:2056"])
+                self.assertNotIn("unsupported_crs", payload)
+
+    def test_declared_wgs84_crs_is_neither_transformed_nor_flagged(self) -> None:
+        document = {
+            "type": "FeatureCollection",
+            "crs": {
+                "type": "name",
+                "properties": {"name": "urn:ogc:def:crs:OGC:1.3:CRS84"},
+            },
+            "features": [
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [7.4386, 46.9511]},
+                    "properties": {},
+                }
+            ],
+        }
+        payload = _parse_structured_bytes(
+            json.dumps(document).encode("utf-8"), False, ".geojson"
+        )
+        coordinates = payload["geojson"]["features"][0]["geometry"]["coordinates"]
+        self.assertEqual(coordinates, [7.4386, 46.9511])
+        self.assertNotIn("reprojected_from", payload)
+        self.assertNotIn("unsupported_crs", payload)
+
+    def test_truncated_preview_keeps_the_declared_foreign_crs_warning(self) -> None:
+        prefix = (
+            b'{"type": "FeatureCollection", "crs": {"type": "name", "properties": '
+            b'{"name": "urn:ogc:def:crs:EPSG::27700"}}, "features": ['
+            b'{"type": "Feature", "geometry": {"type": "Point", "coordinates": '
+            b'[532949, 179188]}, "properties": {}}, {"type": "Feature", "geo'
+        )
+        payload = _parse_structured_bytes(prefix, True, ".geojson")
+        self.assertEqual(payload["kind"], "geojson")
+        self.assertTrue(payload["truncated_preview"])
+        self.assertEqual(payload["features_shown"], 1)
+        coordinates = payload["geojson"]["features"][0]["geometry"]["coordinates"]
+        self.assertEqual(coordinates, [532949, 179188])
+        self.assertIn("27700", payload["unsupported_crs"])
 
 
 if __name__ == "__main__":

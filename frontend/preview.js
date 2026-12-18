@@ -18,8 +18,12 @@ var PREVIEW_CHART_MAX_POINTS = 100;
 var FALLBACK_PREVIEW_EXTENSIONS = [
   ".csv", ".tsv", ".xlsx", ".ipynb", ".json", ".geojson", ".txt", ".md", ".rst",
   ".yml", ".yaml", ".toml", ".py", ".sh", ".js", ".ts", ".pdf", ".zip",
-  ".png", ".jpg", ".jpeg", ".webp", ".svg"
+  ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz",
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".tif", ".tiff",
+  ".mp4", ".webm", ".mov"
 ];
+/* Data archives spelled with two dots: the whole suffix names the handler. */
+var PREVIEW_COMPOUND_EXTENSIONS = [".tar.gz", ".tar.bz2", ".tar.xz"];
 /* Coordinate and date detection shared by the Profile and Map views. */
 var PREVIEW_LAT_RE = /^lat(itude)?$/i;
 var PREVIEW_LON_RE = /^lon(g|gitude)?$|^lng$/i;
@@ -162,10 +166,16 @@ function pickDefaultPreviewIndex(entries) {
     function (ext) { return ext === ".json"; },
     function (ext) {
       return ext === ".png" || ext === ".jpg" || ext === ".jpeg" ||
-        ext === ".webp" || ext === ".svg";
+        ext === ".gif" || ext === ".webp" || ext === ".svg" ||
+        ext === ".tif" || ext === ".tiff";
     },
+    function (ext) { return ext === ".mp4" || ext === ".webm" || ext === ".mov"; },
     function (ext) { return ext === ".pdf"; },
-    function (ext) { return ext === ".zip"; },
+    function (ext) {
+      return ext === ".zip" || ext === ".tar" || ext === ".tar.gz" ||
+        ext === ".tgz" || ext === ".tar.bz2" || ext === ".tbz2" ||
+        ext === ".tar.xz" || ext === ".txz";
+    },
     function (ext) { return ext === ".txt"; }
   ];
   for (var step = 0; step < ladder.length; step += 1) {
@@ -427,6 +437,10 @@ function renderPreviewPayload(payload, entry) {
     html = renderPreviewPdf(payload, entry);
   } else if (kind === "image") {
     html = renderPreviewImage(payload, entry);
+  } else if (kind === "tiff") {
+    html = renderPreviewTiff(payload, entry);
+  } else if (kind === "video") {
+    html = renderPreviewVideo(payload, entry);
   } else {
     html = renderPreviewUnsupported(payload, entry);
   }
@@ -1183,6 +1197,13 @@ function renderPreviewChart(columns, rows) {
 function previewExtension(name) {
   var text = String(name || "");
   var slash = text.lastIndexOf("/");
+  for (var i = 0; i < PREVIEW_COMPOUND_EXTENSIONS.length; i += 1) {
+    var compound = PREVIEW_COMPOUND_EXTENSIONS[i];
+    if (text.length > compound.length + slash + 1 &&
+        text.slice(-compound.length).toLowerCase() === compound) {
+      return compound; /* run.tar.gz is a TAR archive, never a bare .gz */
+    }
+  }
   var dot = text.lastIndexOf(".");
   if (dot <= slash || dot === text.length - 1) {
     return "";
@@ -1219,7 +1240,11 @@ function renderPreviewZip(payload) {
   for (var i = 0; i < entries.length; i += 1) {
     var entry = entries[i] || {};
     var name = String(entry.name || "");
-    var clickable = isPreviewableInner(name);
+    /* The backend resolves `previewable` from the registry; the client-side
+       check stays as a fallback for payloads cached before that field existed. */
+    var clickable = entry.previewable === undefined
+      ? isPreviewableInner(name)
+      : !!entry.previewable;
     rows += '<tr data-zip-row data-zip-previewable="' + (clickable ? "1" : "0") +
       '" data-zip-search="' +
       escapeHtml((name + " " + String(entry.ext || "")).toLowerCase()) + '"' +
@@ -1238,9 +1263,15 @@ function renderPreviewZip(payload) {
         : "") + "</td>" +
       "</tr>";
   }
-  var banner = "Archive inspected remotely: only the ZIP central directory was read, " +
-    "never the whole archive. Click Preview on a CSV, XLSX, notebook, JSON, text, " +
-    "code, image or PDF entry to read just that file.";
+  var format = String(payload.archive_format || "zip").toUpperCase();
+  var banner = payload.archive_format && payload.archive_format !== "zip"
+    ? "Archive inspected in memory: this " + format + " has no central directory, " +
+      "so the whole file was streamed once under a 25 MB budget and expanded " +
+      "without touching the disk. Click Preview on a CSV, XLSX, notebook, JSON, " +
+      "text, code, image, TIFF or PDF entry to read just that file."
+    : "Archive inspected remotely: only the ZIP central directory was read, " +
+      "never the whole archive. Click Preview on a CSV, XLSX, notebook, JSON, " +
+      "text, code, image, TIFF, video or PDF entry to read just that file.";
   var composition = previewZipSummary(entries);
   if (composition) {
     banner += " Composition: " + composition + ".";
@@ -1632,7 +1663,7 @@ function renderPreviewPdf(payload, entry) {
 /** Remote image URLs are hot-linked; ZIP-extracted ones are safe data URIs. */
 function previewImageUrl(value) {
   var text = String(value === null || value === undefined ? "" : value).trim();
-  if (/^data:image\/(?:png|jpeg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(text)) {
+  if (/^data:image\/(?:png|jpeg|gif|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(text)) {
     return text;
   }
   return safeUrl(text);
@@ -1653,6 +1684,90 @@ function renderPreviewImage(payload, entry) {
   return '<div class="preview-image-wrap"><img class="preview-image" src="' +
     escapeHtml(url) + '" alt="' + escapeHtml(name) + '" loading="lazy"></div>' +
     '<p class="preview-status">' + escapeHtml(note) + "</p>";
+}
+
+/** Compact badge bar of a TIFF header: the scientific raster metadata card. */
+function renderPreviewTiffBadges(metadata) {
+  var info = metadata || {};
+  var bits = [];
+  if (info.width && info.height) {
+    bits.push(info.width + " x " + info.height + " px");
+  }
+  if (info.bit_depth) {
+    bits.push(info.bit_depth + "-bit");
+  }
+  if (info.channels) {
+    bits.push(info.channels === 1 ? "grayscale" : info.channels + " channels");
+  }
+  if (info.compression) {
+    bits.push(info.compression);
+  }
+  if (info.photometric) {
+    bits.push(info.photometric);
+  }
+  if (info.epsg) {
+    bits.push("GeoTIFF, EPSG:" + info.epsg);
+  } else if (info.geotiff) {
+    bits.push("GeoTIFF");
+  }
+  if (info.tiled) {
+    bits.push("tiled");
+  }
+  if (!bits.length) {
+    return "";
+  }
+  var html = '<div class="preview-badges">';
+  for (var i = 0; i < bits.length; i += 1) {
+    html += '<span class="preview-badge">' + escapeHtml(bits[i]) + "</span>";
+  }
+  return html + "</div>";
+}
+
+/** Scientific raster: decoded PNG (backend) or the metadata card alone. */
+function renderPreviewTiff(payload, entry) {
+  var metadata = payload.metadata || {};
+  var badges = renderPreviewTiffBadges(metadata);
+  var note = String(payload.note || "");
+  var url = payload.image_url ? previewImageUrl(payload.image_url) : "";
+  if (!url) {
+    var reason = String(payload.reason ||
+      "This TIFF cannot be decoded in the browser.");
+    return '<div class="preview-unsupported">' +
+      "<p>" + escapeHtml(reason) + "</p>" + badges +
+      (safeUrl(entry && entry.url)
+        ? '<a class="preview-download" href="' +
+          escapeHtml(safeUrl(entry.url)) +
+          '" target="_blank" rel="noopener noreferrer">Download file</a>'
+        : "") +
+    "</div>";
+  }
+  var name = String(payload.inner_path || (entry && entry.key) || "TIFF preview");
+  return badges +
+    '<div class="preview-image-wrap"><img class="preview-image" src="' +
+    escapeHtml(url) + '" alt="' + escapeHtml(name) + '" loading="lazy"></div>' +
+    '<p class="preview-status">' + escapeHtml(
+      (payload.inner_path
+        ? "TIFF decoded from the archive in memory. "
+        : "TIFF decoded by the backend and sent as PNG. ") + note
+    ) + "</p>";
+}
+
+/** Video: hot-linked, so the browser streams it from the repository host. */
+function renderPreviewVideo(payload, entry) {
+  var url = safeUrl(payload.video_url || (entry && entry.url));
+  if (!url) {
+    return renderPreviewUnsupported(
+      { reason: "The video URL could not be validated." },
+      entry
+    );
+  }
+  var mime = String(payload.mime || "video/mp4");
+  return '<video class="preview-video" controls preload="metadata" src="' +
+    escapeHtml(url) + '">Your browser cannot play this ' + escapeHtml(mime) +
+    " file.</video>" +
+    '<p class="preview-status">Playback streams directly from the repository ' +
+    "host - nothing is downloaded through the harvester.</p>" +
+    renderPreviewDownloadHint(entry);
 }
 
 function renderPreviewUnsupported(payload, entry) {
@@ -1682,9 +1797,43 @@ function renderPreviewUnsupported(payload, entry) {
   "</div>";
 }
 
+/** Header notices of a GeoJSON payload: stream-recovered features, sampling,
+    reprojected Swiss coordinates and a declared non-Swiss projected CRS. */
+function renderPreviewGeojsonNotices(payload) {
+  var notices = "";
+  var shown = Number((payload && payload.features_shown) || 0);
+  var total = Number((payload && payload.feature_count) || 0);
+  if (payload && payload.truncated_preview) {
+    notices += '<div class="preview-banner">This file is larger than the 5 MB map ' +
+      "preview limit: the map shows the " + shown + " complete feature(s) " +
+      "recovered from the beginning of the file. Download the original for the " +
+      "complete dataset.</div>";
+  } else if (shown && total > shown) {
+    notices += '<div class="preview-banner">This FeatureCollection holds ' + total +
+      " features; the map renders the first " + shown +
+      ". Download the original for the complete dataset.</div>";
+  }
+  var foreignCrs = String((payload && payload.unsupported_crs) || "");
+  if (foreignCrs) {
+    notices += '<div class="preview-banner">This dataset declares the projected CRS ' +
+      escapeHtml(foreignCrs) + " - its coordinates are not WGS84, so the map " +
+      "draws them as stored and cannot place them accurately. Download the " +
+      "original to reproject them.</div>";
+  }
+  var codes = asArray(payload && payload.reprojected_from);
+  if (codes.length) {
+    notices += '<div class="preview-banner">Swiss projected coordinates (' +
+      escapeHtml(codes.join(", ")) +
+      ") were transformed to WGS84 with the Swisstopo formulas, so the map " +
+      "shows their real location.</div>";
+  }
+  return notices;
+}
+
 /** GeoJSON: map container, status line and a formatted-JSON offline fallback. */
 function renderPreviewGeojsonShell(payload) {
-  return '<div class="preview-map" id="preview-map"></div>' +
+  return renderPreviewGeojsonNotices(payload) +
+    '<div class="preview-map" id="preview-map"></div>' +
     '<p class="preview-status" id="preview-map-status">Loading the interactive map\u2026</p>' +
     '<pre class="preview-code" id="preview-geojson-fallback" hidden>' +
       escapeHtml(prettyJson(payload.geojson)) +

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import unittest
 from datetime import date
@@ -10,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from backend import harvester, scrapers
+from backend import config, harvester, scrapers
 from backend.harvester import _funding_key, _merge_funding, _merge_pair
 from backend.models import HarvestRecord
 from backend.scrapers import FetchResult, _retry_after, infoscience, zenodo
@@ -132,6 +133,230 @@ class MirrorLastRunTestCase(unittest.TestCase):
         self.assertEqual(payload["run"]["id"], row_id)
         self.assertEqual(mirrored["last_run"]["id"], row_id)
         self.assertEqual(mirrored["record_count"], 1)
+
+
+class ZenodoPaginationTestCase(unittest.TestCase):
+    """No page ceiling: the cursor follows ``links.next`` to the last page."""
+
+    @staticmethod
+    def _hit(record_id):
+        return {"id": record_id, "metadata": {"title": f"Record {record_id}"}}
+
+    @staticmethod
+    def _response(status, headers=None, payload=None):
+        response = mock.Mock()
+        response.status_code = status
+        response.headers = headers or {}
+        response.text = ""
+        response.json.return_value = payload if payload is not None else {}
+        return response
+
+    def _fetch(self, loader, date_from="2024-01-01", date_to="2024-01-31"):
+        with mock.patch.object(
+            zenodo, "_fetch_page", side_effect=loader
+        ), mock.patch.object(zenodo.time, "sleep"):
+            return zenodo.fetch_zenodo_records(date_from, date_to)
+
+    def test_every_page_is_followed_without_a_page_cap(self) -> None:
+        """65 pages (1 625 records) is far past the old 60-page ceiling."""
+        total = 25 * 65
+
+        def loader(_session, _query, page):
+            start = (page - 1) * 25
+            hits = [self._hit(index) for index in range(start, min(start + 25, total))]
+            links = {"next": "https://zenodo.org/next"} if start + 25 < total else {}
+            return {"hits": {"hits": hits, "total": total}, "links": links}, 20
+
+        result = self._fetch(loader)
+        self.assertEqual(result.status, scrapers.STATUS_OK)
+        self.assertEqual(result.pages_fetched, 65)
+        self.assertEqual(result.found, total)
+        self.assertEqual(result.total_available, total)
+
+    def test_a_window_above_the_hit_ceiling_is_split_by_date(self) -> None:
+        """InvenioRDM exposes 10 000 hits per query: a wider window is bisected."""
+        windows = []
+
+        def loader(_session, query, page):
+            match = re.search(r"created:\[(\S+) TO (\S+)\]", query)
+            span = (match.group(1), match.group(2))
+            windows.append(span)
+            if span == ("2020-01-01", "2020-12-31"):
+                # The parent window is only probed: its first page is discarded.
+                return {
+                    "hits": {"hits": [self._hit("probe")], "total": 12000},
+                    "links": {"next": "https://zenodo.org/next"},
+                }, 10
+            hits = (
+                [self._hit(f"{span[0]}-{index}") for index in range(25)]
+                if page == 1
+                else [self._hit(f"{span[0]}-late-{index}") for index in range(5)]
+            )
+            links = {"next": "https://zenodo.org/next"} if page == 1 else {}
+            return {"hits": {"hits": hits, "total": 30}, "links": links}, 10
+
+        result = self._fetch(loader, "2020-01-01", "2020-12-31")
+        leaves = list(
+            dict.fromkeys(
+                span for span in windows if span != ("2020-01-01", "2020-12-31")
+            )
+        )
+        self.assertEqual(len(leaves), 2)
+        self.assertEqual(windows[0], ("2020-01-01", "2020-12-31"))
+        # Disjoint halves covering the whole year, later half first.
+        self.assertEqual(leaves[0][1], "2020-12-31")
+        self.assertEqual(leaves[1][0], "2020-01-01")
+        self.assertEqual(result.found, 60)
+        self.assertEqual(result.pages_fetched, 4)
+        self.assertEqual(result.total_available, 60)
+
+    def test_a_single_day_above_the_ceiling_keeps_the_api_window(self) -> None:
+        def loader(_session, _query, _page):
+            hits = [self._hit(index) for index in range(25)]
+            return {"hits": {"hits": hits, "total": 20000}, "links": {}}, 10
+
+        result = self._fetch(loader, "2020-05-05", "2020-05-05")
+        self.assertEqual(result.pages_fetched, 1)
+        self.assertEqual(result.found, 25)
+
+
+class ZenodoRateLimitTestCase(unittest.TestCase):
+    """``Retry-After`` is waited out so a throttle never truncates the window."""
+
+    @staticmethod
+    def _response(status, headers=None, payload=None):
+        response = mock.Mock()
+        response.status_code = status
+        response.headers = headers or {}
+        response.text = ""
+        response.json.return_value = payload if payload is not None else {}
+        return response
+
+    @staticmethod
+    def _hit(record_id):
+        return {"id": record_id, "metadata": {"title": f"Record {record_id}"}}
+
+    def test_retry_after_is_honoured_before_retrying_the_same_page(self) -> None:
+        session = mock.Mock()
+        session.get.side_effect = [
+            self._response(429, {"Retry-After": "7"}),
+            self._response(200, {"X-RateLimit-Remaining": "12"}, {"hits": {"total": 0}}),
+        ]
+        with mock.patch.object(zenodo.time, "sleep") as sleep:
+            payload, remaining = zenodo._fetch_page(session, "q", 3)
+        self.assertEqual(payload["hits"]["total"], 0)
+        self.assertEqual(remaining, 12)
+        sleep.assert_called_once_with(7.0)
+        self.assertEqual(session.get.call_count, 2)
+        self.assertEqual(session.get.call_args.kwargs["params"]["page"], 3)
+
+    def test_a_persistent_429_stops_after_the_retry_budget(self) -> None:
+        session = mock.Mock()
+        session.get.return_value = self._response(429, {"Retry-After": "2"})
+        with mock.patch.object(zenodo.time, "sleep"):
+            with self.assertRaises(zenodo._PageError) as ctx:
+                zenodo._fetch_page(session, "q", 1)
+        self.assertEqual(ctx.exception.status, scrapers.STATUS_RATE_LIMITED)
+        self.assertEqual(ctx.exception.retry_after, 2)
+        self.assertEqual(session.get.call_count, 1 + config.ZENODO_RATE_LIMIT_RETRIES)
+
+    def test_a_429_mid_window_keeps_the_cursor_and_the_records(self) -> None:
+        class FakeSession:
+            def __init__(self, responses):
+                self.headers = {}
+                self._responses = list(responses)
+                self.pages = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def get(self, _url, params=None, timeout=None):
+                self.pages.append((params or {}).get("page"))
+                return self._responses.pop(0)
+
+        first = {
+            "hits": {"hits": [self._hit(index) for index in range(25)], "total": 30},
+            "links": {"next": "https://zenodo.org/next"},
+        }
+        second = {
+            "hits": {"hits": [self._hit(index) for index in range(25, 30)], "total": 30},
+            "links": {},
+        }
+        session = FakeSession(
+            [
+                self._response(200, {"X-RateLimit-Remaining": "20"}, first),
+                self._response(429, {"Retry-After": "4"}),
+                self._response(200, {"X-RateLimit-Remaining": "18"}, second),
+            ]
+        )
+        with mock.patch.object(
+            zenodo.requests, "Session", return_value=session
+        ), mock.patch.object(zenodo.time, "sleep") as sleep:
+            result = zenodo.fetch_zenodo_records("2024-01-01", "2024-01-31")
+        self.assertEqual(result.status, scrapers.STATUS_OK)
+        self.assertEqual(result.found, 30)
+        self.assertEqual(result.pages_fetched, 2)
+        self.assertEqual(session.pages, [1, 2, 2])
+        self.assertIn(mock.call(config.ZENODO_DELAY_SECONDS), sleep.call_args_list)
+
+
+class InfosciencePaginationTestCase(unittest.TestCase):
+    """No page ceiling: DSpace ``totalPages`` alone ends the walk."""
+
+    @staticmethod
+    def _page(page, total_pages=5, total_elements=500):
+        objects = [
+            {
+                "_embedded": {
+                    "indexableObject": {"uuid": f"{page}-{index}", "metadata": {}}
+                }
+            }
+            for index in range(100)
+        ]
+        payload = {
+            "_embedded": {
+                "searchResult": {
+                    "page": {
+                        "totalElements": total_elements,
+                        "totalPages": total_pages,
+                    },
+                    "_embedded": {"objects": objects},
+                }
+            }
+        }
+        return payload, {
+            "status": 200,
+            "retry_after": 0,
+            "error": "",
+            "transport": "requests",
+        }
+
+    def test_every_page_is_followed_past_the_old_three_page_cap(self) -> None:
+        with mock.patch.object(
+            infoscience,
+            "_request_page",
+            side_effect=lambda _session, _params, page: self._page(page),
+        ), mock.patch.object(infoscience.time, "sleep"):
+            result = infoscience.fetch_infoscience_records("2024-01-01", "2024-01-31")
+        self.assertEqual(result.status, scrapers.STATUS_OK)
+        self.assertEqual(result.pages_fetched, 5)
+        self.assertEqual(result.found, 500)
+        self.assertEqual(result.total_available, 500)
+
+    def test_a_diagnostic_page_limit_still_short_circuits(self) -> None:
+        with mock.patch.object(
+            infoscience,
+            "_request_page",
+            side_effect=lambda _session, _params, page: self._page(page),
+        ), mock.patch.object(infoscience.time, "sleep"):
+            result = infoscience.fetch_infoscience_records(
+                "2024-01-01", "2024-01-31", max_pages=2
+            )
+        self.assertEqual(result.pages_fetched, 2)
+        self.assertEqual(result.found, 200)
 
 
 if __name__ == "__main__":

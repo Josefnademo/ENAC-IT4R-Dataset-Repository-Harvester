@@ -1497,6 +1497,35 @@ body.preview-open {
   background: #ffffff;
 }
 
+/* Metadata badge bar of a decoded TIFF/GeoTIFF raster. */
+.preview-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin-bottom: 0.6rem;
+}
+
+.preview-badge {
+  display: inline-block;
+  padding: 0.12rem 0.55rem;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  color: var(--ink-soft);
+  background: var(--gray-soft);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+/* Native video player: the browser streams straight from the repository. */
+.preview-video {
+  display: block;
+  width: 100%;
+  max-height: 58vh;
+  background: #0f172a;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
 /* Native PDF viewer: remote URLs and ZIP members both land in this iframe. */
 .preview-pdf {
   display: block;

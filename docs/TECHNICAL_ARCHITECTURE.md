@@ -318,10 +318,9 @@ infoscience_query ((dc.type:dataset OR dc.type:software OR dc.type:model
                    AND NOT dc.type:"student work" AND NOT dc.type:patent)
 ```
 
-An unfiltered Solr query returns the ~197 000 journal articles of the CRIS, and because
-Infoscience is capped at `INFOSCIENCE_MAX_PAGES * INFOSCIENCE_PAGE_SIZE` = **300 records per
-run** the harvest would stop inside that flood before reaching a single dataset, model or
-research product from an earlier month.
+An unfiltered Solr query returns the ~197 000 journal articles of the CRIS. Pagination is
+no longer capped (§7.2), so the filter is what keeps an *All Time* run inside a sensible
+runtime instead of walking a flood of articles that can never be listed.
 
 Every `code_repo` candidate — from Zenodo or Infoscience — is resolved through the
 single helper pair `models.extract_code_repo_url()` / `models.normalize_code_repo_url()`
@@ -574,8 +573,9 @@ Every constraint below was observed live; the constants live in `backend/config.
 | Page index | 1-based (`page=0` → HTTP 400) | `ZENODO_FIRST_PAGE = 1` |
 | Page size | 25 anonymous hard cap (`size=100` → HTTP 400) | `ZENODO_PAGE_SIZE = 25` |
 | Pacing | — | `ZENODO_DELAY_SECONDS = 2.0` between pages |
-| HTTP 429 | `Retry-After` in seconds | Status `rate_limited`, pagination stops, already-collected page kept |
-| Ceiling | — | `ZENODO_MAX_PAGES = 60` (1 500 records per run) |
+| HTTP 429 | `Retry-After` in seconds | The **same page** is retried after `max(Retry-After, ZENODO_DELAY_SECONDS)`, up to `ZENODO_RATE_LIMIT_RETRIES = 3` times, so the cursor never skips records; only an exhausted budget stops the window, which is then reported as `rate_limited` with every record already collected |
+| Ceiling | none | No page cap: the cursor follows `links.next` to the last page (`ZENODO_MAX_PAGES` was removed) |
+| Hit window | `page * size` must stay below 10 000 | A window whose `hits.total` exceeds `ZENODO_HIT_WINDOW = 10 000` is **bisected by date** (`_split_window()`, later half first so `newest` order survives, `ZENODO_MAX_SPLIT_DEPTH = 8` levels); a single day that still exceeds it is walked up to the API's 10 000-hit window and logged |
 
 ### 7.2 Infoscience (DSpace 7 + CloudFront + AWS WAF)
 
@@ -586,7 +586,7 @@ Every constraint below was observed live; the constants live in `backend/config.
 | Page index | 0-based | `INFOSCIENCE_FIRST_PAGE = 0` |
 | Page size | 100 exact (`size>100` is accepted but objects are clamped while the offset still advances by `page*size` → silent record loss) | `INFOSCIENCE_PAGE_SIZE = 100`, never exceeded |
 | Pacing | — | `INFOSCIENCE_DELAY_SECONDS = 6.5` between pages |
-| Per-run budget | — | `INFOSCIENCE_MAX_PAGES = 3` (300 records) |
+| Per-run budget | none | No page cap: the walk ends on `totalPages`, an empty page or `totalElements` (`INFOSCIENCE_MAX_PAGES` was removed) |
 | AWS WAF Bot Control | HTTP 202 / 405 challenge with `x-amzn-waf-action` (CAPTCHA page) | Detected by header or by a CAPTCHA/AWS-WAF body marker, then the same URL is **replayed through the OS `curl.exe`** (native Schannel TLS), which the edge accepts; the payload is parsed identically |
 
 ### 7.3 Cross-cutting safeguards
@@ -594,10 +594,13 @@ Every constraint below was observed live; the constants live in `backend/config.
 - **One harvest at a time** — non-blocking `_run_lock`; a concurrent call gets HTTP 409.
 - **Failure isolation** — `_safe_fetch` turns any scraper exception into a `FetchResult`
   with `status="error"`, so a broken repository never loses the other repository's records.
-- **Fail fast, never hammer** — both clients stop paginating on the first 429 instead of
-  retrying with back-off, which is the only behaviour that reliably clears CloudFront bans.
-- **Bounded work** — page ceilings, a 60 s per-request timeout, an 800-entry log ring buffer
-  and a 1200-character abstract limit bound memory and runtime.
+- **Two throttling strategies, one rule: never lose a record** — Zenodo advertises a
+  short `Retry-After`, so its page is waited out and retried (§7.1); Infoscience's
+  CloudFront ban lasts 15 minutes and retrying only extends it, so that client still
+  fails fast and keeps the pages it already has (§7.2).
+- **Bounded work** — a 60 s per-request timeout, an 800-entry log ring buffer, a
+  1200-character abstract limit and the per-format preview budgets bound memory and
+  runtime; pagination itself is unbounded so an `All Time` window is never truncated.
 - **Placeholder hygiene** — `#PLACEHOLDER_PARENT_METADATA_VALUE#` (DSpace's "no value"
   marker) is stripped by `models.clean_text()`/`unique()` before anything is stored, so it
   can never surface as a lab name in the UI.
@@ -610,7 +613,8 @@ Every constraint below was observed live; the constants live in `backend/config.
 
 The dashboard must answer "what is inside this record?" without spending a
 multi-gigabyte download. `backend/preview.py` implements `GET /api/preview?url=<file
-url>&name=<filename>&inner=<optional path inside a ZIP>` as a **read-only, bounded**
+url>&name=<filename>&inner=<optional member path inside a ZIP or TAR>` as a
+**read-only, bounded**
 pipeline; `backend/server.py` maps its `PreviewError` to the HTTP status it carries and
 everything else to a JSON body.
 
@@ -679,25 +683,60 @@ reload finds the inventory in SQLite.
 | `.csv`, `.tsv` | Range GET for the first 262 144 bytes, incomplete trailing line dropped, UTF-8 then latin-1, `csv.Sniffer` on the first 8 KB (delimiters `, ; \t \|`), header + at most 100 rows; a first row whose cells all parse as finite floats is treated as **data** (columns become `Col 1…N`) | `{"kind": "table", "truncated", "headerless", "columns", "rows", "row_count_shown"}` |
 | `.xlsx` | Up to 4 194 304 bytes (`MAX_INNER_XLSX_BYTES`), parsed with `zipfile` + `xml.etree` only: first worksheet in workbook order, `xl/sharedStrings.xml`, inline strings, numbers and booleans, sparse cells re-aligned from their `A1` reference, ragged rows padded to the widest one | `{"kind": "table", "truncated", "headerless", "columns", "rows", "row_count_shown", "sheet_name"}`; an unreadable container answers `{"kind": "unsupported", "reason": "Cannot read the spreadsheet container"}` |
 | `.ipynb` | Up to 1 048 576 bytes; Markdown cells verbatim, code cells as fenced blocks labelled with the notebook kernel language, empty cells skipped | `{"kind": "text", "format": "markdown", "truncated", "content"}` |
-| `.geojson`, `.json` | Up to 1 048 576 bytes; JSON parsed; GeoJSON detected via `type` in `FeatureCollection`, `Feature`, `GeometryCollection`, `Point`, `MultiPoint`, `LineString`, `MultiLineString`, `Polygon`, `MultiPolygon` | `{"kind": "geojson", "geojson"}` or `{"kind": "json", "content"}` (pretty-printed); unparsable/truncated JSON degrades to `text` |
+| `.geojson`, `.json` | Up to 5 242 880 bytes (`MAX_GEOJSON_BYTES`); JSON parsed; GeoJSON detected via `type` in `FeatureCollection`, `Feature`, `GeometryCollection`, `Point`, `MultiPoint`, `LineString`, `MultiLineString`, `Polygon`, `MultiPolygon`; a `FeatureCollection` keeps at most `MAX_GEOJSON_FEATURES = 2500` features; a buffer cut by the budget is stream-scanned for complete features; Swiss LV95 (`EPSG:2056`) and LV03 (`EPSG:21781`) metre coordinates are transformed to WGS84 unless the document declares another CRS | `{"kind": "geojson", "geojson", "features_shown"?, "feature_count"?, "truncated_preview"?, "reprojected_from"?, "unsupported_crs"?}` or `{"kind": "json", "content"}` (pretty-printed); unparsable/truncated JSON degrades to `text` |
 | `.pdf` | A direct URL is fetched, never hot-linked: Zenodo answers `/content` with `Content-Disposition: attachment`, so an `<iframe>` would download the file instead of rendering it. `_preview_pdf()` reads up to 8 388 608 bytes (`MAX_INNER_PDF_BYTES`) through `_fetch_bytes()` and inlines the bytes; a PDF inside a ZIP is extracted under the same cap | `{"kind": "pdf", "content_base64", "byte_size"}` directly, or `{"kind": "pdf", "pdf_base64", "from_zip": true, "inner_path"}` from a ZIP; anything over the cap answers `{"kind": "unsupported", "reason": "PDF exceeds the 8 MB inline preview limit — download original to view"}` |
-| Source code and configuration: `.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.vue`, `.c`, `.cpp`, `.h`, `.hpp`, `.rs`, `.go`, `.java`, `.r`, `.jl`, `.m`, `.sql`, `.sh`, `.bash`, `.zsh`, `.toml`, `.ini`, `.cfg`, `.conf`, `.xml`, `.rst`, `.tex`, `.bib`, `.gitignore`, `.env.example`, plus the exact basenames `Makefile`, `Dockerfile`, `LICENSE` and `README` | Same 256 KB text reader as `.txt` and same `TEXT_BYTE_LIMIT`; exact basenames are matched first, so `README.md` still resolves through its extension | `{"kind": "text", "truncated", "content"}` |
-| `.txt`, `.md`, `.yml`, `.yaml` | Up to 262 144 bytes, UTF-8/latin-1 | `{"kind": "text", "truncated", "content"}` |
-| `.zip` | Central directory through HTTP Range requests, at most 200 listed entries | `{"kind": "zip", "entry_count", "entries": [{name, size, size_human, ext}]}` |
-| `.zip` + `inner=<member>` | Central directory located as below, then **only that member's compressed bytes** are fetched; member budget 10 MB uncompressed / 12 MB compressed, images 4 MB, PDFs 8 MB | same payload as the matching direct format, plus `"inner_path"`; an extracted image becomes `{"kind": "image", "image_url": "data:<mime>;base64,…", "from_zip": true}` |
-| `.png`, `.jpg`, `.jpeg`, `.webp`, `.svg` | No proxy at all: the validated URL is returned for hot-linking | `{"kind": "image", "image_url"}` |
+| Source code and configuration: `.py`, `.js`, `.ts`, `.jsx`, `.tsx`, `.vue`, `.c`, `.cpp`, `.h`, `.hpp`, `.rs`, `.go`, `.java`, `.cs`, `.r`, `.jl`, `.m`, `.groovy`, `.tcl`, `.ijm`, `.sql`, `.sh`, `.bash`, `.zsh`, `.toml`, `.ini`, `.cfg`, `.conf`, `.in`, `.xml`, `.rst`, `.tex`, `.bib`, `.cff`, `.rmd`, `.gitignore`, `.env.example`, plus the exact basenames `Makefile`, `Dockerfile`, `LICENSE` and `README` | Same 256 KB text reader as `.txt` and same `TEXT_BYTE_LIMIT`; exact basenames are matched first, so `README.md` still resolves through its extension | `{"kind": "text", "truncated", "content"}` |
+| `.txt`, `.md`, `.yml`, `.yaml`, scientific text (`.xyz`, `.cif`, `.pdb`, `.sha256`, `.errors`) | Up to 262 144 bytes, UTF-8/latin-1 | `{"kind": "text", "truncated", "content"}` |
+| `.zip` | Central directory through HTTP Range requests, at most 200 listed entries | `{"kind": "zip", "archive_format": "zip", "entry_count", "entries": [{name, size, size_human, ext, previewable}]}` |
+| `.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz` | No central directory exists, so the whole archive is streamed **once** under `MAX_TAR_BYTES = 26 214 400` and expanded in memory (never written to disk): at most 200 regular-file entries, directories skipped | the ZIP listing payload with `"archive_format": "tar"` / `"tar.gz"` / …; above the budget, `{"kind": "unsupported", "reason": "TAR archive is <size> — beyond the 25 MB inspection limit…", "archive_bytes": <size>}` |
+| `.zip` / TAR + `inner=<member>` | ZIP: the central directory is located as below and **only that member's compressed bytes** are fetched (10 MB uncompressed / 12 MB compressed, images 4 MB, PDFs 8 MB). TAR: the archive is streamed once and the member sliced out; `..`, absolute and `C:` paths are rejected with **400**, and nested archives/videos with the appropriate notice | same payload as the matching direct format, plus `"inner_path"`; an extracted image becomes `{"kind": "image", "image_url": "data:<mime>;base64,…", "from_zip": true}` |
+| `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.svg` | No proxy at all: the validated URL is returned for hot-linking | `{"kind": "image", "image_url"}` |
+| `.tif`, `.tiff` | `struct` + `zlib` only. IFD0 is parsed into tags (dimensions, `BitsPerSample`, `SamplesPerPixel`, compression, predictor, PhotometricInterpretation, strips/tiles) and the raster is decoded when it is ≤ 12 MB (`MAX_TIFF_INLINE_BYTES`) with compression 1 / 8 / 32946 / 32773 (Deflate handled as zlib **or** raw deflate), planar chunky, 8/16-bit, 1–4 samples, strips **or** tiles; 16-bit samples are min..max normalised to 0..255 and WhiteIsZero is inverted, then encoded as a PNG data URI | `{"kind": "tiff", "metadata": {width, height, bit_depth, channels, compression, photometric, tiled, geotiff, pixel_scale?, tiepoint?, epsg?}, "image_url": "data:image/png;base64,…", "note"}`; unsupported compression, oversized pixels or a > 12 MB file answer the same card **without** `image_url` plus a `reason` (header-only: a 1 MB prefix is read, `"file_bytes"` is set) |
+| `.mp4`, `.webm`, `.mov` | No backend fetch and no byte budget: the validated URL goes to a native `<video controls preload="metadata">` | `{"kind": "video", "video_url", "mime"}`; inside an archive the member answers `{"kind": "unsupported", "reason": "Video streams from the repository host — download the archive member to play it"}` |
 | anything else (`.nc`, `.zarr`, `.gpkg`, `.parquet`, `.h5`, …) | no fetch | `{"kind": "unsupported", "reason": "Binary scientific format — download record to inspect in Python/QGIS"}` |
-| archives that are not ZIP (`.tar.gz`, `.tgz`, `.tar`, `.rar`, `.7z`, `.bz2`, `.xz`) | no fetch: only ZIP exposes a readable central directory over ranges | `{"kind": "unsupported", "reason": "Archive format — download to inspect locally"}` — the same wording is used for such a file stored **inside** a ZIP |
+| archives that still cannot be read (`.rar`, `.7z`, `.bz2`, `.xz`) | no fetch: proprietary decoding or a single compressed stream with no member table | `{"kind": "unsupported", "reason": "Archive format — download to inspect locally"}` — the same wording is used for such a file (or a nested `.zip`/TAR) stored **inside** an archive |
 
 Every payload the byte budget actually cut carries `"byte_limit": <bytes>`, added by
 `_build_preview_payload()`: the viewer banner therefore reports the budget that really
-applies (256 KB for text and tables, 1 MB for JSON/GeoJSON) instead of a hardcoded
+applies (256 KB for text and tables, 5 MB for JSON/GeoJSON) instead of a hardcoded
 size, and a complete payload carries no `byte_limit` at all. A truncated `.geojson`
 never parses as JSON, so its text fallback also carries `"geojson_truncated": true`
-and the viewer states that the 1 MB map limit — not the file — is what hides the
+and the viewer states that the 5 MB map limit — not the file — is what hides the
 geometry. One preview request has a 30 s read budget (`PREVIEW_TIMEOUT`): a stalled
 Zenodo file server that would eventually answer `504 Gateway Time-out` fails fast with
 a clean UI message instead of freezing the modal for two minutes.
+
+A GeoJSON document that exceeds `MAX_GEOJSON_BYTES` is not thrown away: the 5 MB buffer
+cannot parse as one JSON value, but a `FeatureCollection` is a flat `"features": [` array,
+so `_recover_geojson_collection()` walks it with `json.JSONDecoder().raw_decode()` and
+keeps every **complete** `Feature` before the cut (up to `MAX_GEOJSON_FEATURES`), reading
+`type` and `crs` from the surviving head. The result is a normal `kind: geojson` payload
+plus `"truncated_preview": true` and `"features_shown"`, so a 40 MB survey export still
+opens on the map; only a file whose buffer ends inside the first feature falls back to
+text, with `"geojson_truncated": true` explaining that the 5 MB map limit is not the
+file's fault.
+
+A GeoJSON that does parse is then prepared for the map:
+
+* **sampling** — a `FeatureCollection` larger than `MAX_GEOJSON_FEATURES = 2500`
+  features keeps its first 2 500 (`feature_count` / `features_shown` tell the viewer to
+  show a banner) instead of falling back to raw JSON text;
+* **declared CRS** — `_geojson_crs_name()` reads `crs.properties.name` (or the older
+  `crs.properties.code` shorthand) and `_classify_geojson_crs()` sorts it into
+  `none` / `swiss` / `geographic` / `foreign`. `swiss` (`2056`, `21781`, `CH1903`,
+  `LV95`, `LV03`) and `none` allow the reprojection below; `geographic` (`CRS84`,
+  `EPSG:4326`, `4258`, `4979`) is already lon/lat, so nothing happens and no warning is
+  shown; `foreign` disables the conversion entirely and surfaces the declared name as
+  `"unsupported_crs"` — British National Grid `EPSG::27700` stores `[532949, 179188]`,
+  which falls inside the LV03 metre ranges by accident, and must not be re-plotted as
+  if it were Bern;
+* **Swiss CRS** — coordinates in metres are not lon/lat, so `_swiss_epsg()` recognises
+  LV95 (`EPSG:2056`, easting ≈ 2.48–2.84 M, northing ≈ 1.07–1.30 M) and LV03
+  (`EPSG:21781`, ≈ 480–840 k / 70–300 k) and `_ch1903_to_wgs84()` applies the official
+  Swisstopo approximate formulas (~1 m accuracy) after removing the LV95 2 000 000 /
+  1 000 000 offset. Only geometry `coordinates` (and `GeometryCollection.geometries`)
+  are touched, never `properties`, and `reprojected_from` reports the EPSG codes that
+  were rewritten. Everything else is left exactly as stored.
 
 `_fetch_bytes()` asks for `limit + 1` bytes through a `Range` header and stops as
 soon as the buffer exceeds the budget, so truncation is detected without reading the
@@ -706,8 +745,9 @@ rather than decompressed bytes, a `200` response (server ignoring Range) is stil
 capped by `iter_content`, and a `416` (range past EOF) is retried without Range.
 Direct downloads and ZIP members share the same byte parsers
 (`_parse_table_bytes()`, `_parse_xlsx_bytes()`, `_parse_notebook_bytes()`,
-`_parse_structured_bytes()`, `_parse_text_bytes()`), so a CSV, spreadsheet or notebook
-renders identically whether it sits behind a URL or inside an archive.
+`_parse_structured_bytes()`, `_parse_tiff_bytes()`, `_parse_text_bytes()`), so a CSV,
+spreadsheet, raster or notebook renders identically whether it sits behind a URL or
+inside an archive.
 
 CSV, TSV and XLSX all converge on `_table_payload()`, so the frontend only ever sees
 one tabular contract: `_collect_grid()` strips blank rows and checks the 100-row cap
@@ -716,8 +756,9 @@ one tabular contract: `_collect_grid()` strips blank rows and checks the 100-row
 headerless instrument dump, `_header_columns()` names every column of the header row (a
 blank or whitespace-only cell becomes `Col N`, so Profile rows and Chart axis dropdowns
 never show an empty label), and `sheet_name` is added when the container has one.
-`_unsupported_reason()` keeps the notice honest: a `.tar.gz` is an archive the browser
-cannot open, not a "binary scientific format".
+`_unsupported_reason()` keeps the notice honest: `.rar`, `.7z`, `.bz2` and `.xz` are
+archives the browser cannot open, not a "binary scientific format", and ZIP/TAR are
+real handlers rather than archive notices.
 
 Every preview request goes through one module-level `HTTP_SESSION` (pool 4/8) whose
 adapter carries `urllib3`'s `Retry(total=2, connect=2, read=1, backoff_factor=0.25)`
@@ -732,10 +773,10 @@ idle (or after `_fetch_bytes()` closes a partial response early), clears the poo
 `_HttpRangeFile(io.RawIOBase)` is a seekable, read-only file object over
 `Range: bytes=start-end` GETs:
 
-* `_remote_zip_size()` first tries `HEAD` (6 s budget) for `Content-Length` and
+* `_remote_file_size()` first tries `HEAD` (6 s budget) for `Content-Length` and
   `Accept-Ranges: bytes`; Zenodo's CDN omits `Accept-Ranges` and answers HEAD slowly,
   so a one-byte `Range` GET confirms the capability and yields the total size from
-  `Content-Range: bytes 0-0/<total>`;
+  `Content-Range: bytes 0-0/<total>` (TAR and TIFF handlers reuse the same probe);
 * a `200` answer is accepted in addition to `206` only when the range is
   `0..(size-1)` and `Content-Length` matches the archive size — some CDNs do that
   for a small file whose requested range spans all of it; any other status is
@@ -768,7 +809,63 @@ classifies `inner` through `resolve_preview_spec()` — an unsupported extension
   overlay can build a Blob URL; a larger one gets the same "too large" notice instead of
   a truncated file.
 
-### 8.5 Frontend renderers and session cache
+### 8.5 TAR archives and scientific rasters
+
+**TAR.** `tarfile` has no random access over HTTP: a `.tar` (never mind `.tar.gz`,
+`.tar.bz2`, `.tar.xz`) only reveals its members by walking the whole stream. The
+handler therefore has a different shape from the ZIP one, and the UI does not notice:
+
+1. `_remote_file_size()` probes the size (HEAD, then a 1-byte `Range` GET). A file above
+   `MAX_TAR_BYTES = 26 214 400` is answered immediately with
+   `{"kind": "unsupported", "reason": "TAR archive is 240 MB — beyond the 25 MB
+   inspection limit…", "archive_bytes": 240…}` and the overlay's download link — the
+   archive is never fetched;
+2. otherwise `_fetch_bytes(url, MAX_TAR_BYTES)` streams it once, `truncated` covering the
+   server that hid its size;
+3. `_tar_members()` opens `io.BytesIO` in `r:*` mode (auto-detecting gzip/bzip2/xz) and
+   keeps regular files only, so the payload is the **ZIP listing payload** —
+   `{"kind": "zip", "archive_format": "tar.gz", "entry_count", "entries": [...]}` — and
+   `renderPreviewZip()` renders it with the same table, filter, `Preview` pills and
+   breadcrumb. Only the banner wording changes, because the archive really was streamed;
+4. `inner=` goes to `_preview_tar_member()`: `_validate_member_path()` rejects `..`,
+   absolute and drive-qualified paths with **400**, nested `.zip`/TAR members and videos
+   are refused before any fetch, `getmember()` answers **404** when missing, a member
+   above `MAX_ZIP_MEMBER_BYTES` answers **413**, and the bytes then flow through
+   `_render_member_payload()` — the single tail ZIP members also use, so a `.csv` inside
+   a `.tar.gz` becomes the same table payload as a standalone CSV.
+
+`file_extension()` recognises the compound suffixes (`.tar.gz`, `.tar.bz2`, `.tar.xz`)
+so the registry resolves them to `tar` before `.gz`/`.xz` can claim them; the frontend
+mirrors that in `previewExtension()` through `PREVIEW_COMPOUND_EXTENSIONS`.
+
+**TIFF.** A `.tif` is decoded with `struct` and `zlib` alone:
+
+* `_tiff_read_fields()` walks IFD0 (byte order `II`/`MM`, 12-byte entries, inline values
+  up to 4 bytes, otherwise an offset), keeping the tags the card needs and **skipping**
+  values stored outside the fetched prefix instead of failing;
+* `_tiff_metadata()` derives dimensions, `bit_depth`, channels, compression name/code,
+  photometric, planar/tiled flags and the GeoTIFF keys (`ModelPixelScaleTag`,
+  `ModelTiepointTag`, and the `ProjectedCSTypeGeoKey` / `GeographicTypeGeoKey` of
+  `GeoKeyDirectoryTag`, surfaced as `epsg`);
+* `_tiff_raster()` requires 8/16-bit, 1–4 chunky samples, ≤ `MAX_TIFF_PIXELS` and one of
+  the supported compressions, then blits strips (`StripOffsets`/`RowsPerStrip`) or tiles
+  (`TileOffsets`/`TileWidth`) into one buffer, reversing predictor 2 when present;
+* 16-bit samples are stretched from `min..max` to `0..255` (dark 16-bit microscopy and
+  satellite scenes are otherwise invisible on screen), alpha is scaled by `>> 8`, and
+  WhiteIsZero is inverted; `_png_bytes()` writes a real PNG (IHDR/IDAT/IEND with
+  CRC-32s) that the browser renders as a `data:image/png;base64,…` URI;
+* anything the decoder cannot do (LZW, JPEG-in-TIFF, palette/CMYK, planar, > 12 MB,
+  > 16 M pixels) still answers `{"kind": "tiff", "metadata": …}` plus a `reason`, so the
+  metadata card is never lost. A file larger than `MAX_TIFF_INLINE_BYTES` is described
+  from a `TIFF_HEADER_PREFIX_BYTES = 1 MB` prefix (`"file_bytes"` carries the real size).
+
+**Video.** `.mp4`, `.webm` and `.mov` are hot-linked: `build_preview()` returns
+`{"kind": "video", "video_url", "mime"}` without touching the network, and
+`renderPreviewVideo()` emits a responsive `<video controls preload="metadata">` with a
+note that playback streams from the repository host. A video **inside** an archive cannot
+be streamed that way, so the member answers a notice pointing at the download.
+
+### 8.6 Frontend renderers and session cache
 
 The overlay lives in `frontend/preview.js`, loaded before `app.js`; `app.js` calls
 `initPreview()` once and keeps only the delegated `[data-preview-id]` click that
@@ -800,15 +897,23 @@ file never inherits the previous one's chart axes.
   offered when a numeric lat/lon pair holds at least one plausible point, and
   `previewTableGeojson()` turns the rows into GeoJSON points for the same lazy Leaflet
   loader.
-* **geojson** — `renderPreviewGeojsonShell()` emits the map container, a status line
+* **geojson** — `renderPreviewGeojsonNotices()` first renders the banners a payload asks
+  for: a stream-recovered `truncated_preview` (with the number of complete features that
+  fit), feature sampling to 2 500, a declared non-Swiss projected CRS
+  (`unsupported_crs`, HTML-escaped, explaining that the map cannot place those
+  coordinates), and a Swiss CRS reprojected to WGS84. `renderPreviewGeojsonShell()` then
+  emits the map container, a status line
   and a hidden `<pre class="preview-code">` fallback. `loadLeaflet()` lazily injects
   `leaflet@1.9.4` CSS + JS from unpkg **only on first use**; `mountPreviewMap()` adds
   an OpenStreetMap tile layer, fits bounds to the GeoJSON layer, and binds a popup
   listing up to 12 feature properties (all HTML-escaped). If the CDN is unreachable,
   the map is hidden and the formatted GeoJSON is revealed instead.
-* **zip** — internal paths, extension badges, uncompressed sizes and a **Preview** pill
-  on CSV/TSV/XLSX/notebook/JSON/GeoJSON/text/Markdown/YAML/image/PDF/source-code
-  members. The banner adds the extension composition ("180 .csv · 12 .png") and
+* **zip** — the same renderer serves ZIP **and** TAR listings (the payload is identical
+  apart from `archive_format`): internal paths, extension badges, uncompressed sizes and
+  a **Preview** pill
+  on CSV/TSV/XLSX/notebook/JSON/GeoJSON/text/Markdown/YAML/image/TIFF/PDF/source-code
+  members. The banner adds the extension composition ("180 .csv · 12 .png") and a
+  format-specific preamble (central directory for ZIP, single streamed read for TAR);
   `bindPreviewZipFilter()` drives a path/extension search plus a **Previewable only**
   facet over `data-zip-search` / `data-zip-previewable`. Previewable rows carry
   `data-zip-inner`; one delegated click on `#preview-body` calls
@@ -831,7 +936,15 @@ file never inherits the previous one's chart axes.
   **Rendered | Raw** toggle re-renders from the cached payload without a new request.
 * **image** — a centered, responsive `<img>` (max-height 58 vh); `previewImageUrl()`
   accepts both allow-listed `https://` URLs and the `data:image/…;base64,` payloads
-  produced for ZIP members.
+  produced for archive members, GIF included.
+* **tiff** — `renderPreviewTiff()` puts a `renderPreviewTiffBadges()` bar
+  (`1920 x 1080 px · 16-bit · grayscale · Deflate · GeoTIFF, EPSG:2056`) above the
+  decoded PNG, or above the reason and download button when the backend could only
+  return the header card. The rendering note (`16-bit samples normalised from …`)
+  documents any dynamic-range stretch.
+* **video** — `renderPreviewVideo()` emits `<video class="preview-video" controls
+  preload="metadata" src="…">` against the allow-listed URL, with a note that playback
+  streams from the repository host.
 * **pdf** — every PDF payload carries base64 bytes (`content_base64` for a direct file,
   `pdf_base64` for a ZIP member), so `renderPreviewPdf()` always wraps them with
   `base64ToBlob(encoded, "application/pdf")` and mounts that Blob URL in
@@ -846,8 +959,9 @@ file never inherits the previous one's chart axes.
 `entries`, `populatePreviewSelect()` fills `#preview-file` (`key · size_human`, the
 list disabled below two files) and `pickDefaultPreviewIndex()` chooses the file to
 render first (a `README.md`, then `.md`, `.geojson`, `.csv`/`.tsv`/`.xlsx`, `.ipynb`,
-`.json`, an image, a PDF, a ZIP, a `.txt`, and only then the first inventory entry —
-listing index 0 is often the multi-gigabyte archive). When the record has no cached
+`.json`, an image or TIFF, a video, a PDF, a ZIP/TAR, a `.txt`, and only then the first
+inventory entry — listing index 0 is often the multi-gigabyte archive). When the record
+has no cached
 entries, the body shows "Loading file list from repository…",
 `GET /api/record-files?id=<canonical_id>` is awaited under the same
 `previewState.token` guard, the returned summary is written into `state.items`
@@ -873,7 +987,7 @@ the `preview-open` scroll lock.
 |---|---|---|
 | `backend/config.py` | Paths, verified API constants, `RESOURCE_FILTERS` taxonomy | Add a filter (e.g. `publication`) by adding a key with `zenodo_query`, `infoscience_query`, `classes`, `label`, `pill`, `description` |
 | `backend/models.py` | `HarvestRecord`, `clean_text()`, `split_keywords()`, type classification, file summaries (counts + first 25 `entries` with download URLs) | Add a field: extend the dataclass, `to_dict()`, `record_from_row()` and `storage.COLUMNS` |
-| `backend/preview.py` | SSRF allow-list, the `PREVIEW_REGISTRY` format table, bounded Range fetches per format, shared byte parsers, table/JSON/GeoJSON/text/ZIP/image/PDF payloads, ZIP-member extraction (`inner=`), on-demand Zenodo file inventory | Add a format: one `PREVIEW_REGISTRY` entry, plus a `_parse_<format>_bytes()` parser and a dispatch branch when it needs a new `kind`; a new trusted host goes in `ALLOWED_HOSTS` |
+| `backend/preview.py` | SSRF allow-list, the `PREVIEW_REGISTRY` format table, bounded Range fetches per format, shared byte parsers, table/JSON/GeoJSON/text/ZIP/TAR/image/TIFF/video/PDF payloads, archive-member extraction (`inner=`), GeoJSON sampling + Swiss reprojection, on-demand Zenodo file inventory | Add a format: one `PREVIEW_REGISTRY` entry, plus a `_parse_<format>_bytes()` parser and a dispatch branch when it needs a new `kind`; a compound suffix goes in `models.COMPOUND_EXTENSIONS` **and** `PREVIEW_COMPOUND_EXTENSIONS` in the viewer; a new trusted host goes in `ALLOWED_HOSTS` |
 | `backend/scrapers/__init__.py` | The `FetchResult` contract, the three `STATUS_*` constants and `_retry_after()`, the `Retry-After` reader both scrapers import | Add a repository: return a `FetchResult` from a `fetch_<source>_records()` function |
 | `backend/scrapers/zenodo.py` | Lucene query build, creator/grant/license extraction, keyword splitting, pacing | Add a metadata extractor (e.g. `metadata.dates`) |
 | `backend/scrapers/infoscience.py` | Solr query build, DSpace metadata extraction, WAF replay | Add a CRIS field (`cris.virtual.*`) to the record mapping |
@@ -881,7 +995,7 @@ the `preview-open` scroll lock.
 | `backend/storage.py` | SQLite schema, delta detection, JSON mirror, on-demand `file_summary` caching | Add a tracked field to `TRACKED_FIELDS` to make it delta-sensitive |
 | `backend/logger.py` | Ring-buffer log handler + cursor snapshots | Change `LOG_BUFFER_SIZE` for a longer console history |
 | `backend/server.py` | Static serving + JSON API; branded `GET /favicon.ico` served from `assets/icon.ico`; instance handshake (`write_instance_record()` / `remove_instance_record()` on `data/instance.json`) | Add a new `/api/*` route in `_handle_api()` |
-| `frontend/preview.js` | The whole preview overlay: `previewState`, on-demand file inventory, session cache (`MAX_PREVIEW_CACHE`), the `Table \| Profile \| Chart \| Map` views over one tabular payload, row/ZIP filters, clickable ZIP members with breadcrumb, Markdown renderer (also used for notebooks), image/PDF/unsupported/GeoJSON renderers and the lazy Leaflet loader | Member previewability comes from `state.previewExtensions` (the backend registry), so new member types need no change here; a new view goes in `renderPreviewPayload()`, and a new toggle reuses the delegated `[data-*]` click handler in `initPreview()` |
+| `frontend/preview.js` | The whole preview overlay: `previewState`, on-demand file inventory, session cache (`MAX_PREVIEW_CACHE`), the `Table \| Profile \| Chart \| Map` views over one tabular payload, row/archive filters, clickable ZIP **and** TAR members with breadcrumb, Markdown renderer (also used for notebooks), image/TIFF/video/PDF/unsupported/GeoJSON renderers and the lazy Leaflet loader | Member previewability comes from `state.previewExtensions` (the backend registry), so new member types need no change here; a new view goes in `renderPreviewPayload()`, and a new toggle reuses the delegated `[data-*]` click handler in `initPreview()` |
 | `frontend/app.js` | Rendering, filtering, exports, adaptive log polling (`scheduleLogPoll()`), and the single-control collapsible contract (`collapsiblePill()`, `renderCollapsibleText()` for prose, `renderCollapsibleItems()` for lists, behind one `[data-collapsible-toggle]` handler) | Field renderers are centralized in `metaList()`, `renderAuthors()`, `renderHeaderBadges()`, `renderFunding()` and `renderKeywords()`; the label vocabulary in `SOURCE_LABELS` and `FALLBACK_FILTERS`; preview entry points in `frontend/preview.js` |
 | `ENAC-IT4R-Harvester.spec` | PyInstaller recipe for the zero-install desktop build: `frontend/` and `assets/` as data, explicit stdlib hidden imports, one-file `console=True` EXE on every platform, branded `icon=` for `EXE`/`BUNDLE` via `_icon()`, macOS `BUNDLE` (§11); `APP_VERSION` is read with `runpy` so no import hacks are needed | A new bundled folder goes in `DATAS`, a dynamically imported module in `HIDDEN_IMPORTS`, a macOS metadata key in `info_plist` |
 
@@ -904,12 +1018,13 @@ python tasks.py check    # compileall + node --check on both JS files + this sui
 | Module | Coverage |
 |---|---|
 | `test_models_and_storage.py` | `HarvestRecord` helpers and file summaries; delta detection across `new` / `updated` / `unchanged`; superset merge that must survive a later partial harvest; `update_file_summary()` mirroring; `MAX_RUNS_PER_SCOPE` retention; and the desktop packaging contract (frozen `FRONTEND_DIR` / `DATA_DIR` resolution for the portable and per-user cases, `find_available_port()` on a busy socket, the startup banner, the flag-free CLI default, single-instance reuse through `instance.json` + `/api/status` against a threaded stub server, the console-title fallback, `.ico` / `.icns` container parsing, the inline SVG + `/favicon.ico` wiring, the workflow/release assertions, and the absence of lint suppressions) |
-| `test_harvester.py` | Cross-repository funding de-duplication (`"Fostering … Exascale"` and `"FOSTERING … EXASCALE (EoCoE-III)"` collapse to one badge while distinct grants survive); the `Retry-After` reader both scrapers import from `backend.scrapers`; and the JSON-mirror parity of `last_run.id` — one mocked `execute_harvest()` writes the same row id to `harvest_runs` and to `dataset_cache.json` |
-| `test_preview_and_api.py` | SSRF allow-list, `resolve_preview_spec()` matrix, `supported_preview_extensions()`, the shared table/structured parsers (GeoJSON detected from a `.json` body too), in-memory ZIP central directory and member extraction (CSV, code, PDF, PNG, `.json` / `.geojson` map members, 404/413 cases), direct PDF/image dispatch, and a real `create_server(port=0)` instance serving `/api/data`, `/api/filters`, `/api/logs`, `/api/status`, `/api/preview`, `/api/record-files` and `GET /favicon.ico` |
+| `test_harvester.py` | Cross-repository funding de-duplication (`"Fostering … Exascale"` and `"FOSTERING … EXASCALE (EoCoE-III)"` collapse to one badge while distinct grants survive); the `Retry-After` reader both scrapers import from `backend.scrapers`; unbounded pagination (65 Zenodo pages walked without a cap, five Infoscience pages past the old three-page ceiling, `max_pages` honoured as a diagnostic override); automatic date-range splitting when `hits.total` exceeds the 10 000-hit window; 429 handling (the same page is retried after `Retry-After`, the retry budget is respected, and a mid-window throttle keeps the cursor and every record); and the JSON-mirror parity of `last_run.id` — one mocked `execute_harvest()` writes the same row id to `harvest_runs` and to `dataset_cache.json` |
+| `test_preview_and_api.py` | SSRF allow-list, `resolve_preview_spec()` matrix (TAR variants, TIFF, GIF, video, citation/scientific text), `supported_preview_extensions()`, the shared table/structured parsers (GeoJSON detected from a `.json` body too), in-memory ZIP central directory and member extraction (CSV, code, PDF, PNG, GIF, `.json` / `.geojson` map members, TIFF, 404/413 cases), in-memory `.tar.gz` listing + member extraction + traversal rejection + oversized notice, hand-built TIFF decoding (8-bit RGB, 16-bit Deflate with dynamic-range normalisation, PackBits, WhiteIsZero, GeoTIFF tags, LZW metadata-only fallback, header-only read of a huge raster), video/GIF dispatch without a backend fetch, GeoJSON sampling, stream recovery of a > 5 MB truncated `FeatureCollection`, LV95/LV03 → WGS84 reprojection and the declared-CRS guard (`EPSG::27700` is never mistaken for LV03), direct PDF/image dispatch, and a real `create_server(port=0)` instance serving `/api/data`, `/api/filters`, `/api/logs`, `/api/status`, `/api/preview`, `/api/record-files` and `GET /favicon.ico` |
 | `test_e2e_playwright.py` | Optional Chromium walkthrough (cards, search, keyword badge, preview modal with the `Table → Profile → Chart` tabs, `Escape`); the fixture dates are generated from `date.today()`, so the card always falls inside the default seven-day window, and the run fails on any console error or uncaught page error. Skipped with `unittest.skipUnless` when `playwright` is not installed |
 
-The ZIP cases patch `_remote_zip_size()` and `_HttpRangeFile` with a buffered archive, so
-the remote-inspection code runs unmodified without contacting Zenodo; the harvest cases patch
+The archive cases patch `_remote_file_size()` and `_HttpRangeFile` with a buffered ZIP,
+or `_fetch_bytes()` with a buffered `.tar.gz`, so the remote-inspection code runs
+unmodified without contacting Zenodo; the harvest cases patch
 both `fetch_*_records()` functions and `get_storage()`; the API cases patch
 `storage._default_storage` with a temporary SQLite database.
 

@@ -109,10 +109,18 @@ ZENODO_COMMUNITY_RECORDS_URL = (
 )
 ZENODO_PAGE_SIZE = 25           # anonymous hard cap: size > 25 -> HTTP 400
 ZENODO_FIRST_PAGE = 1           # strictly 1-indexed: page=0 -> HTTP 400
-ZENODO_MAX_PAGES = 60           # 60 * 25 = 1500 records ceiling per run
 ZENODO_DELAY_SECONDS = 2.0      # polite pacing between pages
 ZENODO_RATE_LIMIT_FLOOR = 3     # pause when X-RateLimit-Remaining <= 3
 ZENODO_RATE_LIMIT_PAUSE = 15.0  # seconds to cool down
+#: ``page * size`` must stay below 10 000: InvenioRDM refuses (or silently
+#: empties) deeper offsets. A window holding more hits than that is split by date
+#: instead of being truncated, so an ``All Time`` harvest still reaches every
+#: record.
+ZENODO_HIT_WINDOW = 10_000
+ZENODO_MAX_SPLIT_DEPTH = 8      # 2**8 date windows: ~11.7 M records per horizon
+#: A 429 carries ``Retry-After``: waiting that long and retrying the same page
+#: keeps the cursor, where fail-fast would drop the rest of the window.
+ZENODO_RATE_LIMIT_RETRIES = 3
 ZENODO_SORT = "newest"
 
 # ---------------------------------------------------------------------------
@@ -124,7 +132,6 @@ INFOSCIENCE_SEARCH_URL = f"{INFOSCIENCE_API_BASE}/discover/search/objects"
 INFOSCIENCE_CONFIGURATION = "researchoutputs"
 INFOSCIENCE_PAGE_SIZE = 100     # never >100: DSpace clamps objects but not offset
 INFOSCIENCE_FIRST_PAGE = 0      # strictly 0-indexed
-INFOSCIENCE_MAX_PAGES = 3       # CloudFront burst budget: 3 * 100 records / run
 INFOSCIENCE_DELAY_SECONDS = 6.5  # host-wide 429 after ~13 calls / 2 minutes
 INFOSCIENCE_SORT = "dc.date.accessioned,desc"
 
@@ -192,8 +199,8 @@ RESOURCE_FILTERS = {
             "workflows, other products) — never journal articles or student work."
         ),
         # Never an unfiltered query: an empty Infoscience clause returns ~197 000
-        # journal articles, and the 300-record page cap would then stop before
-        # reaching any dataset from an earlier month.
+        # journal articles and harvesting them all would take hours, so the type
+        # filter stays even though pagination itself is no longer capped.
         "zenodo_query": (
             "(resource_type.type:dataset OR resource_type.type:software "
             "OR resource_type.type:model OR resource_type.type:workflow "
