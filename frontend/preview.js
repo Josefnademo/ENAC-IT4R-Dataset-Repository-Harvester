@@ -30,6 +30,22 @@ var PREVIEW_LON_RE = /^lon(g|gitude)?$|^lng$/i;
 var PREVIEW_DATE_RE = /^\d{4}-\d{2}-\d{2}/;
 /* A PDF extracted from a ZIP is shown through a Blob URL that must be revoked. */
 var previewObjectUrl = null;
+/* Molecular structures: the backend sends them as bounded text and the overlay
+   draws the same payload in 3D through 3Dmol.js. */
+var PREVIEW_STRUCTURE_EXTENSIONS = [".xyz", ".pdb", ".cif"];
+/* 3dmol.org answers HTTP 403 to non-browser user agents; jsDelivr serves the
+   published npm build (3dmol 3.0.0, verified HTTP 200) which still assigns
+   window.$3Dmol with createViewer. The version is pinned: an unpinned package
+   path would silently swap the renderer under the WebGL guards below. */
+var PREVIEW_3DMOL_URL = "https://cdn.jsdelivr.net/npm/3dmol@3.0.0/build/3Dmol-min.js";
+var PREVIEW_STRUCTURE_MAX_ELEMENTS = 8;
+/* A GeoJSON in a foreign CRS is listed as a property table, not mapped. */
+var PREVIEW_GEOJSON_PROPERTY_ROWS = 100;
+var PREVIEW_STRUCTURE_STYLES = [
+  { value: "ballstick", label: "Ball & Stick" },
+  { value: "sphere", label: "Spacefill" },
+  { value: "line", label: "Line" }
+];
 
 var previewState = {
   item: null,
@@ -43,11 +59,14 @@ var previewState = {
   chartType: null,
   logY: false,
   token: 0,
-  map: null
+  map: null,
+  structureStyle: null
 };
 var previewEls = {};
 var previewCache = new Map();
 var leafletPromise = null;
+var structureLibraryPromise = null;
+var structureViewer = null;
 
 /* --------------------------------------------------------------- bootstrap */
 function initPreview() {
@@ -101,6 +120,22 @@ function initPreview() {
     if (tableView) {
       previewState.view = tableView.getAttribute("data-table-view") || "";
       renderPreviewPayload(previewState.payload, previewState.entry);
+      return;
+    }
+    var structureView = event.target.closest("[data-structure-view]");
+    if (structureView) {
+      previewState.view = structureView.getAttribute("data-structure-view") === "raw"
+        ? "structure-raw"
+        : "";
+      renderPreviewPayload(previewState.payload, previewState.entry);
+      return;
+    }
+    var geojsonView = event.target.closest("[data-geojson-view]");
+    if (geojsonView) {
+      previewState.view = geojsonView.getAttribute("data-geojson-view") === "raw"
+        ? "geojson-raw"
+        : "";
+      renderPreviewPayload(previewState.payload, previewState.entry);
     }
   });
   previewEls.body.addEventListener("change", function (event) {
@@ -124,6 +159,12 @@ function initPreview() {
     if (logToggle) {
       previewState.logY = !!logToggle.checked;
       renderPreviewPayload(previewState.payload, previewState.entry);
+      return;
+    }
+    var structureStyle = event.target.closest("[data-structure-style]");
+    if (structureStyle) {
+      previewState.structureStyle = structureStyle.value;
+      applyPreviewStructureStyle(); /* restyle in place: no re-render */
     }
   });
 }
@@ -309,6 +350,7 @@ function closePreview() {
   previewState.item = null;
   previewState.entries = [];
   destroyPreviewMap();
+  destroyPreviewStructure();
   releasePreviewPdf();
   previewEls.modal.hidden = true;
   previewEls.body.innerHTML = "";
@@ -357,7 +399,9 @@ async function loadPreviewFile(index, innerPath) {
   previewState.chartY = null;
   previewState.chartType = null;
   previewState.logY = false;
+  previewState.structureStyle = null;
   destroyPreviewMap();
+  destroyPreviewStructure();
   releasePreviewPdf();
 
   previewEls.file.value = String(index);
@@ -424,6 +468,12 @@ function renderPreviewPayload(payload, entry) {
   previewState.entry = entry;
 
   var kind = String((payload && payload.kind) || "unsupported");
+  /* A molecular structure is a text payload the overlay also draws in 3D. */
+  var structure = kind === "text" ? previewStructureExtension(payload, entry) : "";
+  /* Parsed once here: the 3D mount below reuses this model. */
+  var structureModel = structure
+    ? previewStructureModel(payload.content, structure, !!payload.truncated)
+    : null;
   var html = "";
   if (kind === "table") {
     html = renderPreviewTable(payload, entry);
@@ -432,7 +482,9 @@ function renderPreviewPayload(payload, entry) {
   } else if (kind === "zip") {
     html = renderPreviewZip(payload);
   } else if (kind === "json" || kind === "text") {
-    html = renderPreviewCode(payload, entry);
+    html = structure
+      ? renderPreviewStructure(payload, entry, structure, structureModel)
+      : renderPreviewCode(payload, entry);
   } else if (kind === "pdf") {
     html = renderPreviewPdf(payload, entry);
   } else if (kind === "image") {
@@ -445,6 +497,7 @@ function renderPreviewPayload(payload, entry) {
     html = renderPreviewUnsupported(payload, entry);
   }
 
+  destroyPreviewStructure(); /* the old canvas leaves the DOM below */
   var innerPath = String((payload && payload.inner_path) || "");
   previewEls.body.innerHTML =
     (innerPath ? renderPreviewInnerBar(entry, innerPath) : "") + html;
@@ -455,9 +508,13 @@ function renderPreviewPayload(payload, entry) {
       mountPreviewMap(previewTableGeojson(payload));
     }
   } else if (kind === "geojson") {
-    mountPreviewMap(payload.geojson);
+    if (!(payload && payload.unsupported_crs)) {
+      mountPreviewMap(payload.geojson); /* a foreign CRS is listed, never mapped */
+    }
   } else if (kind === "zip") {
     bindPreviewZipFilter();
+  } else if (structure && previewState.view !== "structure-raw") {
+    mountPreviewStructure(payload, structure, structureModel);
   }
 }
 
@@ -1264,14 +1321,24 @@ function renderPreviewZip(payload) {
       "</tr>";
   }
   var format = String(payload.archive_format || "zip").toUpperCase();
-  var banner = payload.archive_format && payload.archive_format !== "zip"
-    ? "Archive inspected in memory: this " + format + " has no central directory, " +
+  var partial = !!payload.partial_listing;
+  var banner;
+  if (partial) {
+    banner = "Partial listing of a " + (formatBytes(payload.archive_bytes) || "large") +
+      " " + format + " archive: TAR has no central directory, so only the first " +
+      (formatBytes(payload.prefix_bytes) || "megabyte") + " of the stream was read " +
+      "and the " + entries.length + " member(s) declared at its beginning were " +
+      "recovered. Download the original to list and extract the whole archive.";
+  } else if (payload.archive_format && payload.archive_format !== "zip") {
+    banner = "Archive inspected in memory: this " + format + " has no central directory, " +
       "so the whole file was streamed once under a 25 MB budget and expanded " +
       "without touching the disk. Click Preview on a CSV, XLSX, notebook, JSON, " +
-      "text, code, image, TIFF or PDF entry to read just that file."
-    : "Archive inspected remotely: only the ZIP central directory was read, " +
+      "text, code, image, TIFF or PDF entry to read just that file.";
+  } else {
+    banner = "Archive inspected remotely: only the ZIP central directory was read, " +
       "never the whole archive. Click Preview on a CSV, XLSX, notebook, JSON, " +
       "text, code, image, TIFF, video or PDF entry to read just that file.";
+  }
   var composition = previewZipSummary(entries);
   if (composition) {
     banner += " Composition: " + composition + ".";
@@ -1279,11 +1346,16 @@ function renderPreviewZip(payload) {
   if (total > entries.length) {
     banner += " Showing the first " + entries.length + " of " + total + " entries.";
   }
+  /* A partial listing never holds a previewable entry, so the facet is moot. */
+  var facet = partial
+    ? '<label class="preview-check" title="A partial listing cannot open a member">' +
+      '<input type="checkbox" id="preview-zip-previewable" disabled>Previewable only</label>'
+    : '<label class="preview-check"><input type="checkbox" id="preview-zip-previewable">' +
+      "Previewable only</label>";
   var tools = '<div class="preview-tools">' +
     '<input type="search" id="preview-zip-filter" class="preview-filter-input" ' +
       'placeholder="Filter by path or extension\u2026" aria-label="Filter archive entries">' +
-    '<label class="preview-check"><input type="checkbox" id="preview-zip-previewable">' +
-      "Previewable only</label>" +
+    facet +
     '<span class="preview-filter-count" id="preview-zip-count"></span>' +
   "</div>";
   return '<div class="preview-banner">' + escapeHtml(banner) + "</div>" + tools +
@@ -1370,19 +1442,21 @@ function formatBytes(value) {
 
 /** Truncation banner of a text payload, driven by the backend ``byte_limit``.
 
-    The budget is never hardcoded here: a text file stops at 256 KB while a
-    GeoJSON document stops at 1 MB, and a truncated ``.geojson`` says so
+    The budget is never hardcoded here: the backend sends the number that really
+    cut the file (256 KB for source text, 1 MB for tables, notebooks and
+    structures, 2 MB for GeoJSON), and a truncated ``.geojson`` says so
     explicitly because the geometry - not the file - is what got cut. */
 function renderPreviewTruncationBanner(payload) {
   if (!payload || !payload.truncated) {
     return "";
   }
   var message;
+  var limit = formatBytes(payload.byte_limit);
   if (payload.geojson_truncated) {
-    message = "GeoJSON exceeds the 1 MB map preview limit \u2014 showing raw " +
-      "truncated text. Download the original file to inspect the full map.";
+    message = "GeoJSON exceeds the " + (limit ? limit + " " : "") +
+      "map preview limit \u2014 showing raw truncated text. Download the original " +
+      "file to inspect the full map.";
   } else {
-    var limit = formatBytes(payload.byte_limit);
     message = limit
       ? "Preview limited to the first " + limit + " of the file."
       : "Preview limited to the first part of the file.";
@@ -1804,34 +1878,145 @@ function renderPreviewGeojsonNotices(payload) {
   var shown = Number((payload && payload.features_shown) || 0);
   var total = Number((payload && payload.feature_count) || 0);
   if (payload && payload.truncated_preview) {
-    notices += '<div class="preview-banner">This file is larger than the 5 MB map ' +
-      "preview limit: the map shows the " + shown + " complete feature(s) " +
-      "recovered from the beginning of the file. Download the original for the " +
-      "complete dataset.</div>";
+    var mapLimit = formatBytes(payload && payload.byte_limit);
+    notices += '<div class="preview-banner">This file is larger than the ' +
+      (mapLimit ? mapLimit + " " : "") + "map preview limit: the view shows the " +
+      shown + " complete feature(s) recovered from the beginning of the file. " +
+      "Download the original for the complete dataset.</div>";
   } else if (shown && total > shown) {
     notices += '<div class="preview-banner">This FeatureCollection holds ' + total +
-      " features; the map renders the first " + shown +
+      " features; the view renders the first " + shown +
       ". Download the original for the complete dataset.</div>";
   }
   var foreignCrs = String((payload && payload.unsupported_crs) || "");
   if (foreignCrs) {
     notices += '<div class="preview-banner">This dataset declares the projected CRS ' +
-      escapeHtml(foreignCrs) + " - its coordinates are not WGS84, so the map " +
-      "draws them as stored and cannot place them accurately. Download the " +
-      "original to reproject them.</div>";
+      escapeHtml(foreignCrs) + " - its coordinates are not WGS84, so a map " +
+      "would place them wrongly. The overlay lists the features and their " +
+      "properties instead; download the original to reproject them.</div>";
   }
   var codes = asArray(payload && payload.reprojected_from);
   if (codes.length) {
-    notices += '<div class="preview-banner">Swiss projected coordinates (' +
+    notices += '<div class="preview-banner">Projected coordinates (' +
       escapeHtml(codes.join(", ")) +
-      ") were transformed to WGS84 with the Swisstopo formulas, so the map " +
-      "shows their real location.</div>";
+      ") were transformed to WGS84 with built-in approximate formulas, so the " +
+      "map shows their real location.</div>";
   }
   return notices;
 }
 
-/** GeoJSON: map container, status line and a formatted-JSON offline fallback. */
+/** Feature objects of any GeoJSON document: a bare geometry becomes one row. */
+function previewGeojsonFeatures(payload) {
+  var geojson = (payload && payload.geojson) || {};
+  var type = String(geojson.type || "");
+  if (type === "FeatureCollection") {
+    return asArray(geojson.features);
+  }
+  if (type === "Feature") {
+    return [geojson];
+  }
+  return type ? [{ type: "Feature", geometry: geojson, properties: {} }] : [];
+}
+
+/** Geometry-type badges of a feature list ("12 Point", "3 Polygon"). */
+function renderPreviewGeojsonBadges(features) {
+  var order = [];
+  var counts = Object.create(null);
+  for (var i = 0; i < features.length; i += 1) {
+    var geometry = (features[i] && features[i].geometry) || {};
+    var type = String(geometry.type || "Geometry");
+    if (counts[type] === undefined) {
+      counts[type] = 0;
+      order.push(type);
+    }
+    counts[type] += 1;
+  }
+  if (!order.length) {
+    return "";
+  }
+  var bits = [features.length + (features.length === 1 ? " feature" : " features")];
+  for (var g = 0; g < order.length; g += 1) {
+    bits.push(order[g] + " " + counts[order[g]]);
+  }
+  var html = '<div class="preview-badges">';
+  for (var b = 0; b < bits.length; b += 1) {
+    html += '<span class="preview-badge">' + escapeHtml(bits[b]) + "</span>";
+  }
+  return html + "</div>";
+}
+
+/** Property table of the first features: union of the property keys in the
+    order they appear, with a leading "Geometry" column. */
+function previewGeojsonPropertyTable(features) {
+  var columns = ["Geometry"];
+  var seen = Object.create(null);
+  var kept = [];
+  var limit = Math.min(features.length, PREVIEW_GEOJSON_PROPERTY_ROWS);
+  for (var i = 0; i < limit; i += 1) {
+    var feature = features[i] || {};
+    var properties = feature.properties && typeof feature.properties === "object"
+      ? feature.properties
+      : {};
+    var keys = Object.keys(properties);
+    for (var k = 0; k < keys.length; k += 1) {
+      if (!seen[keys[k]]) {
+        seen[keys[k]] = true;
+        columns.push(keys[k]);
+      }
+    }
+    kept.push({ geometry: feature.geometry || {}, properties: properties });
+  }
+  var rows = [];
+  for (var r = 0; r < kept.length; r += 1) {
+    var row = [String(kept[r].geometry.type || "")];
+    for (var c = 1; c < columns.length; c += 1) {
+      var value = kept[r].properties[columns[c]];
+      if (value !== null && typeof value === "object") {
+        value = JSON.stringify(value);
+      }
+      row.push(value === null || value === undefined ? "" : value);
+    }
+    rows.push(row);
+  }
+  return { columns: kept.length ? columns : [], rows: rows };
+}
+
+/** A GeoJSON whose coordinates live in a foreign projected CRS is never mapped:
+    the overlay shows what the document holds instead - feature and geometry
+    badges plus the property table of its first 100 features. */
+function renderPreviewGeojsonForeignShell(payload) {
+  var features = previewGeojsonFeatures(payload);
+  var table = previewGeojsonPropertyTable(features);
+  var raw = previewState.view === "geojson-raw";
+  var toggle = '<div class="preview-tools">' +
+    '<div class="preview-view-toggle" role="group" ' +
+      'aria-label="Feature properties or raw JSON">' +
+      '<button type="button" data-geojson-view="properties" class="' +
+        (raw ? "" : "is-active") + '">Properties</button>' +
+      '<button type="button" data-geojson-view="raw" class="' +
+        (raw ? "is-active" : "") + '">Raw JSON</button>' +
+    "</div></div>";
+  var body;
+  if (raw || !table.columns.length) {
+    body = '<pre class="preview-code">' + escapeHtml(prettyJson(payload.geojson)) + "</pre>";
+  } else {
+    body = renderPreviewTableBody(table.columns, table.rows);
+    if (features.length > PREVIEW_GEOJSON_PROPERTY_ROWS) {
+      body += '<p class="preview-status">Showing the properties of the first ' +
+        PREVIEW_GEOJSON_PROPERTY_ROWS + " of " + features.length +
+        " feature(s).</p>";
+    }
+  }
+  return renderPreviewGeojsonBadges(features) + toggle + body;
+}
+
+/** GeoJSON: map container, status line and a formatted-JSON offline fallback,
+    unless the document declares a CRS the map cannot place. */
 function renderPreviewGeojsonShell(payload) {
+  if (payload && payload.unsupported_crs) {
+    return renderPreviewGeojsonNotices(payload) +
+      renderPreviewGeojsonForeignShell(payload);
+  }
   return renderPreviewGeojsonNotices(payload) +
     '<div class="preview-map" id="preview-map"></div>' +
     '<p class="preview-status" id="preview-map-status">Loading the interactive map\u2026</p>' +
@@ -1840,6 +2025,484 @@ function renderPreviewGeojsonShell(payload) {
     "</pre>";
 }
 
+
+/* ---------------------------------------------- 3D molecular structures */
+/** Extension of a molecular structure payload, or "" for any other text. */
+function previewStructureExtension(payload, entry) {
+  var name = String((payload && payload.inner_path) || (entry && entry.key) || "");
+  var ext = previewExtension(name);
+  return PREVIEW_STRUCTURE_EXTENSIONS.indexOf(ext) === -1 ? "" : ext;
+}
+
+/** Element symbol of a free-form XYZ token: "CL", "C1", "fe2+" -> "Cl", "C", "Fe". */
+function previewElementSymbol(token) {
+  var letters = String(token === null || token === undefined ? "" : token)
+    .replace(/^[^A-Za-z]+/, "")
+    .replace(/[^A-Za-z].*$/, "");
+  if (!letters) {
+    return "";
+  }
+  return letters.charAt(0).toUpperCase() + letters.slice(1, 2).toLowerCase();
+}
+
+/** Element symbol from an atom *name*: PDB justifies two-letter elements to
+    the left ("FE  ", "CA  " for calcium) and single-letter ones to the right
+    (" CA " is the alpha carbon), while mmCIF labels use the case ("Fe1"). */
+function previewElementFromAtomName(name) {
+  var field = String(name === null || name === undefined ? "" : name);
+  var letters = field.replace(/[^A-Za-z]/g, "");
+  if (!letters) {
+    return "";
+  }
+  var second = letters.charAt(1);
+  if (!second) {
+    return letters.charAt(0).toUpperCase();
+  }
+  var left = field.charAt(0) === letters.charAt(0) && field.charAt(2) === " ";
+  var twoLetter = left || second === second.toLowerCase();
+  return letters.charAt(0).toUpperCase() + (twoLetter ? second.toLowerCase() : "");
+}
+
+/** Atom lines of an XYZ file as 3Dmol reads them: one element symbol and three
+    numbers, trailing site indices and suffixes dropped. */
+function previewXyzAtoms(lines) {
+  var atoms = [];
+  for (var i = 2; i < lines.length; i += 1) {
+    var tokens = lines[i].trim().split(/\s+/);
+    if (tokens.length < 4) {
+      continue;
+    }
+    var element = previewElementSymbol(tokens[0]);
+    var x = Number(tokens[1]);
+    var y = Number(tokens[2]);
+    var z = Number(tokens[3]);
+    if (!element || !isFinite(x) || !isFinite(y) || !isFinite(z)) {
+      continue;
+    }
+    atoms.push(element + " " + x + " " + y + " " + z);
+  }
+  return atoms;
+}
+
+function previewPdbSymbols(lines) {
+  var symbols = [];
+  for (var i = 0; i < lines.length; i += 1) {
+    var line = lines[i];
+    if (!/^(ATOM|HETATM)\s/.test(line)) {
+      continue;
+    }
+    var symbol = previewElementSymbol(line.slice(76, 78)) ||
+      previewElementFromAtomName(line.slice(12, 16));
+    if (symbol) {
+      symbols.push(symbol);
+    }
+  }
+  return symbols;
+}
+
+/** Element and label columns of the CIF ``_atom_site`` loop, or ``null``. */
+function previewCifLoop(lines) {
+  for (var i = 0; i < lines.length; i += 1) {
+    if (lines[i].trim().toLowerCase() !== "loop_") {
+      continue;
+    }
+    var fields = [];
+    var row = i + 1;
+    while (row < lines.length && lines[row].trim().charAt(0) === "_") {
+      fields.push(lines[row].trim().split(/\s+/)[0].toLowerCase());
+      row += 1;
+    }
+    var symbol = fields.indexOf("_atom_site_type_symbol");
+    var label = fields.indexOf("_atom_site_label");
+    if (fields.length && (symbol !== -1 || label !== -1)) {
+      return { start: row, width: fields.length, symbol: symbol, label: label };
+    }
+  }
+  return null;
+}
+
+function previewCifSymbols(lines) {
+  var loop = previewCifLoop(lines);
+  var symbols = [];
+  if (!loop) {
+    return symbols;
+  }
+  for (var i = loop.start; i < lines.length; i += 1) {
+    var text = lines[i].trim();
+    if (!text) {
+      continue;
+    }
+    var head = text.charAt(0);
+    if (head === "#" || head === "_" || text.toLowerCase() === "loop_" ||
+        /^data_/i.test(text)) {
+      break; /* end of the atom site loop */
+    }
+    var tokens = text.split(/\s+/);
+    if (tokens.length < loop.width) {
+      break; /* a row cut by the byte budget, or a record wrapped over lines */
+    }
+    var symbol = loop.symbol === -1 ? "" : previewElementSymbol(tokens[loop.symbol]);
+    if (!symbol && loop.label !== -1) {
+      symbol = previewElementFromAtomName(tokens[loop.label]);
+    }
+    if (symbol) {
+      symbols.push(symbol);
+    }
+  }
+  return symbols;
+}
+
+/** Parsed structure: the text handed to 3Dmol plus the element symbols of the
+    atoms it holds.
+
+    `.xyz` is normalised because 3Dmol refuses a file that announces more atoms
+    than the buffer holds - exactly what a truncated `.xyz` looks like - and
+    chokes on trailing site indices. `.pdb` and `.cif` are passed through
+    untouched. In every format the last line of a *truncated* buffer is dropped,
+    since the byte budget may have cut it in the middle of a record. The payload
+    itself is never rewritten: the Raw view shows the file as it arrived. */
+function previewStructureModel(content, ext, truncated) {
+  var lines = String(content === null || content === undefined ? "" : content)
+    .replace(/\r\n?/g, "\n").split("\n");
+  if (truncated && lines.length > 1) {
+    lines = lines.slice(0, -1);
+  }
+  if (ext === ".xyz") {
+    var atoms = previewXyzAtoms(lines);
+    var elements = [];
+    for (var a = 0; a < atoms.length; a += 1) {
+      elements.push(atoms[a].split(" ")[0]);
+    }
+    return {
+      symbols: elements,
+      text: atoms.length
+        ? atoms.length + "\n" + (lines[1] || "") + "\n" + atoms.join("\n")
+        : ""
+    };
+  }
+  if (ext === ".pdb") {
+    return { symbols: previewPdbSymbols(lines), text: lines.join("\n") };
+  }
+  return { symbols: previewCifSymbols(lines), text: lines.join("\n") };
+}
+
+/** Metadata badge bar of a 3D model: atom count, then the first elements. */
+function renderPreviewStructureBadges(symbols) {
+  var order = [];
+  var counts = Object.create(null);
+  for (var i = 0; i < symbols.length; i += 1) {
+    var symbol = symbols[i];
+    if (counts[symbol] === undefined) {
+      counts[symbol] = 0;
+      order.push(symbol);
+    }
+    counts[symbol] += 1;
+  }
+  if (!order.length) {
+    return "";
+  }
+  var bits = [symbols.length + (symbols.length === 1 ? " atom" : " atoms")];
+  var shown = Math.min(order.length, PREVIEW_STRUCTURE_MAX_ELEMENTS);
+  for (var e = 0; e < shown; e += 1) {
+    bits.push(order[e] + " " + counts[order[e]]);
+  }
+  if (order.length > shown) {
+    bits.push("+" + (order.length - shown) + " more");
+  }
+  var html = '<div class="preview-badges">';
+  for (var b = 0; b < bits.length; b += 1) {
+    html += '<span class="preview-badge">' + escapeHtml(bits[b]) + "</span>";
+  }
+  return html + "</div>";
+}
+
+function previewStructureStyle() {
+  for (var i = 0; i < PREVIEW_STRUCTURE_STYLES.length; i += 1) {
+    if (PREVIEW_STRUCTURE_STYLES[i].value === previewState.structureStyle) {
+      return previewState.structureStyle;
+    }
+  }
+  return PREVIEW_STRUCTURE_STYLES[0].value;
+}
+
+/** Molecular structure: 3D model (default) or raw text, plus the element card.
+    A file that carries no readable atom record falls back to the text alone. */
+function renderPreviewStructure(payload, entry, ext, parsed) {
+  var content = String(payload.content === null || payload.content === undefined
+    ? ""
+    : payload.content);
+  var model = parsed || previewStructureModel(content, ext, !!payload.truncated);
+  var banner = renderPreviewTruncationBanner(payload);
+  if (!model.symbols.length) {
+    return banner +
+      '<div class="preview-banner">No atom record could be read from this file ' +
+      "\u2014 showing the raw text instead.</div>" +
+      '<pre class="preview-code">' + escapeHtml(content) + "</pre>";
+  }
+  if (payload.truncated) {
+    banner += '<div class="preview-banner">The 3D model renders the atoms of ' +
+      "this partial read only.</div>";
+  }
+
+  var raw = previewState.view === "structure-raw";
+  var tools = '<div class="preview-tools">' +
+    '<div class="preview-view-toggle" role="group" ' +
+      'aria-label="3D model or raw structure">' +
+      '<button type="button" data-structure-view="3d" class="' +
+        (raw ? "" : "is-active") + '">3D</button>' +
+      '<button type="button" data-structure-view="raw" class="' +
+        (raw ? "is-active" : "") + '">Raw</button>' +
+    "</div>";
+  if (!raw) {
+    var style = previewStructureStyle();
+    tools += '<span class="preview-axis">' +
+      '<label for="preview-structure-style">Style</label>' +
+      '<select id="preview-structure-style" data-structure-style="style">';
+    for (var s = 0; s < PREVIEW_STRUCTURE_STYLES.length; s += 1) {
+      tools += '<option value="' + escapeHtml(PREVIEW_STRUCTURE_STYLES[s].value) + '"' +
+        (PREVIEW_STRUCTURE_STYLES[s].value === style ? " selected" : "") + ">" +
+        escapeHtml(PREVIEW_STRUCTURE_STYLES[s].label) + "</option>";
+    }
+    tools += "</select></span>";
+  }
+  tools += "</div>";
+
+  var html = banner + renderPreviewStructureBadges(model.symbols) + tools;
+  if (raw) {
+    return html + '<pre class="preview-code">' + escapeHtml(content) + "</pre>";
+  }
+  return html +
+    '<div class="preview-structure" id="preview-structure"></div>' +
+    '<p class="preview-status" id="preview-structure-status">' +
+      "Building the 3D model\u2026</p>" +
+    '<pre class="preview-code" id="preview-structure-raw" hidden>' +
+      escapeHtml(content) +
+    "</pre>";
+}
+
+/** 3Dmol.js is injected from its CDN only the first time a structure is opened. */
+function load3Dmol() {
+  if (window.$3Dmol) {
+    return Promise.resolve(window.$3Dmol);
+  }
+  if (structureLibraryPromise) {
+    return structureLibraryPromise;
+  }
+  structureLibraryPromise = new Promise(function (resolve, reject) {
+    var script = document.createElement("script");
+    script.src = PREVIEW_3DMOL_URL;
+    script.async = true;
+    script.setAttribute("data-3dmol-js", "true");
+    script.onload = function () {
+      if (window.$3Dmol) {
+        resolve(window.$3Dmol);
+      } else {
+        reject(new Error("3Dmol.js did not initialise"));
+      }
+    };
+    script.onerror = function () {
+      reject(new Error("3Dmol.js failed to load"));
+    };
+    document.head.appendChild(script);
+  });
+  structureLibraryPromise.catch(function () {
+    structureLibraryPromise = null; /* allow a retry on the next structure */
+  });
+  return structureLibraryPromise;
+}
+
+/** 3Dmol style spec of the selected representation. */
+function previewStructureStyleSpec(style) {
+  if (style === "sphere") {
+    return { sphere: { scale: 0.75, colorscheme: "Jmol" } };
+  }
+  if (style === "line") {
+    return { line: { linewidth: 2, colorscheme: "Jmol" } };
+  }
+  return {
+    stick: { radius: 0.14, colorscheme: "Jmol" },
+    sphere: { scale: 0.28, colorscheme: "Jmol" }
+  };
+}
+
+/** Re-style the live model after the style selector changed: no re-render. */
+function applyPreviewStructureStyle() {
+  var viewer = structureViewer;
+  if (!viewer) {
+    return;
+  }
+  try {
+    viewer.setStyle({}, previewStructureStyleSpec(previewStructureStyle()));
+    viewer.render();
+  } catch (error) {
+    /* the viewer was destroyed while the style changed */
+  }
+}
+
+/** True when the browser hands out a WebGL context at all. 3Dmol 3.0.0 logs
+    and swallows a failed context creation and then dereferences the null
+    context (``clearDepth``), so the capability is probed first: a browser
+    without WebGL gets an explanation instead of that TypeError. */
+function previewWebglAvailable() {
+  var kinds = ["webgl2", "webgl", "experimental-webgl"];
+  for (var i = 0; i < kinds.length; i += 1) {
+    var canvas = document.createElement("canvas");
+    var context = null;
+    try {
+      context = canvas.getContext(kinds[i], { failIfMajorPerformanceCaveat: false });
+    } catch (error) {
+      context = null; /* an unknown context name can throw */
+    }
+    if (!context) {
+      continue;
+    }
+    try {
+      var lose = context.getExtension("WEBGL_lose_context");
+      if (lose) {
+        lose.loseContext(); /* the probe must not hold one of the few contexts */
+      }
+    } catch (error) {
+      /* nothing to release */
+    }
+    return true;
+  }
+  return false;
+}
+
+/** 3Dmol sizes its canvas from the container, so the container must be attached
+    and laid out first: a 0x0 box would build an invisible viewer. One frame is
+    enough for a freshly rendered tab; after ten the mount stops waiting. */
+function whenPreviewStructureReady(host, token, run, attempt) {
+  var tries = attempt || 0;
+  if (token !== previewState.token || !previewEls.body.contains(host)) {
+    return; /* another file was selected in the meantime */
+  }
+  if ((host.clientWidth > 0 && host.clientHeight > 0) || tries >= 10) {
+    run();
+    return;
+  }
+  window.requestAnimationFrame(function () {
+    whenPreviewStructureReady(host, token, run, tries + 1);
+  });
+}
+
+function mountPreviewStructure(payload, ext, parsed) {
+  var host = document.getElementById("preview-structure");
+  var statusEl = document.getElementById("preview-structure-status");
+  var fallbackEl = document.getElementById("preview-structure-raw");
+  if (!host) {
+    return;
+  }
+  var token = previewState.token;
+  var model = parsed ||
+    previewStructureModel(payload.content, ext, !!payload.truncated);
+
+  /* Script load failure and a runtime/WebGL/parse failure are distinct: each
+     logs the real error and states its own reason instead of blaming "offline". */
+  function showFallback(message) {
+    if (host) {
+      host.hidden = true;
+    }
+    if (fallbackEl) {
+      fallbackEl.hidden = false;
+    }
+    if (statusEl) {
+      statusEl.hidden = false;
+      statusEl.classList.add("is-warn");
+      statusEl.textContent = message;
+    }
+  }
+
+  function fail(stage, error) {
+    var reason = (error && error.message) || String(error || "unknown error");
+    console.warn("3Dmol preview " + stage + ": " + reason, error);
+    showFallback("The 3D viewer " + stage + ": " + reason +
+      ". Showing the raw structure instead.");
+  }
+
+  load3Dmol().then(function ($3Dmol) {
+    if (token !== previewState.token || !previewEls.body.contains(host)) {
+      return; /* another file was selected in the meantime */
+    }
+    if (!previewWebglAvailable()) {
+      console.warn(
+        "3Dmol preview could not start: WebGL is unavailable in this browser"
+      );
+      showFallback("This browser cannot start WebGL, which the 3D viewer " +
+        "needs (hardware acceleration may be disabled, or the GPU/driver is " +
+        "blocked). Showing the raw structure instead.");
+      return;
+    }
+    whenPreviewStructureReady(host, token, function () {
+      destroyPreviewStructure();
+      try {
+        var viewer = $3Dmol.createViewer(host, { backgroundColor: "#0f172a" });
+        structureViewer = viewer;
+        viewer.addModel(
+          model.text,
+          ext === ".xyz" ? "xyz" : ext === ".pdb" ? "pdb" : "cif"
+        );
+        applyPreviewStructureStyle();
+        viewer.zoomTo();
+        viewer.render();
+      } catch (error) {
+        fail("could not draw this structure", error);
+        return;
+      }
+      if (statusEl) {
+        statusEl.hidden = true;
+      }
+    });
+  }, function (error) {
+    fail("could not be loaded", error);
+  });
+}
+
+/** Release the WebGL context before its container leaves the DOM. */
+function destroyPreviewStructure() {
+  var viewer = structureViewer;
+  if (!viewer) {
+    return;
+  }
+  structureViewer = null;
+  var host = document.getElementById("preview-structure");
+  var canvas = host ? host.querySelector("canvas") : null;
+  try {
+    if (typeof viewer.destroy === "function") {
+      viewer.destroy(); /* drops the model, the canvas and its GL resources */
+    } else {
+      /* Older/newer viewers may lack destroy(): drop the model and the canvas. */
+      if (typeof viewer.clear === "function") {
+        viewer.clear();
+      }
+      if (host) {
+        host.innerHTML = "";
+      }
+    }
+  } catch (error) {
+    console.warn("3Dmol viewer teardown failed", error);
+  }
+  releasePreviewWebgl(canvas);
+}
+
+/** Release one canvas' WebGL context: a browser hands out only a handful of
+    live contexts, so opening structures in a row must not exhaust them. A
+    canvas drawn through 3Dmol's shared offscreen context (bitmaprenderer)
+    answers null here and keeps its context, which the next viewer reuses. */
+function releasePreviewWebgl(canvas) {
+  if (!canvas) {
+    return;
+  }
+  try {
+    var context = canvas.getContext("webgl2") || canvas.getContext("webgl");
+    var lose = context && context.getExtension("WEBGL_lose_context");
+    if (lose) {
+      lose.loseContext();
+    }
+  } catch (error) {
+    /* the context is already lost or not releasable */
+  }
+}
 
 /* ------------------------------------------------------------ Leaflet map */
 /** Leaflet is injected from unpkg only the first time a GeoJSON is opened. */

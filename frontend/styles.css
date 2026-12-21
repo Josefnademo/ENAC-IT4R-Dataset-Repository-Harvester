@@ -1440,6 +1440,21 @@ body.preview-open {
   display: none;
 }
 
+/* 3D molecular structure drawn by 3Dmol.js: same frame as the Leaflet map,
+   dark like the code viewer the structure replaces. */
+.preview-structure {
+  position: relative;
+  height: 460px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #0f172a;
+}
+
+.preview-structure[hidden] {
+  display: none;
+}
+
 .preview-status {
   margin: 0.6rem 0 0;
   font-size: 0.78rem;
