@@ -5,7 +5,10 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
+import shutil
 import struct
+import subprocess
 import tarfile
 import tempfile
 import threading
@@ -257,7 +260,7 @@ class PreviewValidationTests(unittest.TestCase):
                 self.assertEqual(resolve_preview_spec(name), expected)
 
     def test_scientific_and_scripting_extensions_are_text(self) -> None:
-        """Citation files, instrument dumps and scripting sources all read as text."""
+        """Citation files, checksum logs and scripting sources read as plain text."""
         for name in (
             "CITATION.cff",
             "analysis.Rmd",
@@ -265,15 +268,20 @@ class PreviewValidationTests(unittest.TestCase):
             "pipeline.groovy",
             "run.tcl",
             "macro.ijm",
-            "trajectory.xyz",
             "release.sha256",
             "Makefile.in",
             "failed.errors",
-            "structure.cif",
-            "protein.pdb",
         ):
             with self.subTest(name=name):
                 self.assertEqual(resolve_preview_spec(name), ("text", TEXT_BYTE_LIMIT))
+
+    def test_molecular_structures_get_the_wider_text_budget(self) -> None:
+        """XYZ/PDB/CIF stay text (the overlay draws them in 3D) but read 1 MB."""
+        for name in ("trajectory.xyz", "protein.pdb", "structure.cif"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    resolve_preview_spec(name), ("text", STRUCTURED_BYTE_LIMIT)
+                )
 
     def test_supported_preview_extensions(self) -> None:
         extensions = supported_preview_extensions()
@@ -868,6 +876,55 @@ class FetchBytesTests(unittest.TestCase):
             session_get.call_args_list[0], session_get.call_args_list[1]
         )
 
+    def test_retry_policy_never_re_downloads_a_stream(self) -> None:
+        """A read retry would silently restart a 25 MB transfer from byte 0."""
+        self.assertEqual(preview.RETRY_POLICY.read, 0)
+        self.assertGreaterEqual(preview.RETRY_POLICY.connect, 1)
+
+    def test_stream_cut_mid_transfer_keeps_what_arrived(self) -> None:
+        """IncompleteRead after megabytes becomes a partial preview, not a 502."""
+
+        class _CutResponse(self._FakeResponse):
+            def iter_content(self, chunk_size=65536):
+                yield b"abc"
+                raise requests.exceptions.ChunkedEncodingError("cut mid-stream")
+
+        response = _CutResponse([])
+        with mock.patch.object(preview.HTTP_SESSION, "get", return_value=response):
+            raw, truncated = preview._fetch_bytes(CSV_URL, 1024)
+
+        self.assertEqual(raw, b"abc")
+        self.assertTrue(truncated)
+        self.assertTrue(response.closed)
+
+    def test_stream_cut_before_any_byte_raises_502(self) -> None:
+        class _DeadResponse(self._FakeResponse):
+            def iter_content(self, chunk_size=65536):
+                raise requests.exceptions.ChunkedEncodingError("no data at all")
+
+        response = _DeadResponse([])
+        with mock.patch.object(preview.HTTP_SESSION, "get", return_value=response):
+            with self.assertRaises(PreviewError) as ctx:
+                preview._fetch_bytes(CSV_URL, 1024)
+
+        self.assertEqual(ctx.exception.status, 502)
+        self.assertTrue(response.closed)
+
+    def test_wall_clock_deadline_stops_a_trickling_stream(self) -> None:
+        """Per-read timeouts never fire on a trickle: the loop budget does."""
+        response = self._FakeResponse([b"aa", b"bb", b"cc"])
+        clock = [0.0, 1.0, 25.0]  # deadline, after chunk 1, after chunk 2
+        with mock.patch.object(
+            preview.HTTP_SESSION, "get", return_value=response
+        ), mock.patch.object(
+            preview.time, "monotonic", side_effect=lambda: clock.pop(0)
+        ):
+            raw, truncated = preview._fetch_bytes(CSV_URL, 1024)
+
+        self.assertEqual(raw, b"aabb")
+        self.assertTrue(truncated)
+        self.assertTrue(response.closed)
+
 
 class ApiServerTests(unittest.TestCase):
     """Live HTTP round-trips against an ephemeral server and a temporary DB."""
@@ -1201,26 +1258,59 @@ class TarArchiveTests(unittest.TestCase):
         self.assertEqual(payload["kind"], "unsupported")
         self.assertIn("streams from the repository host", payload["reason"])
 
-    def test_oversized_archive_reports_its_size_without_fetching(self) -> None:
+    def test_oversized_archive_reads_only_a_prefix(self) -> None:
+        """A multi-GB TAR is sampled from its first megabyte, never downloaded."""
         oversized = MAX_TAR_BYTES * 3
-        with mock.patch.object(
-            preview, "_remote_file_size", return_value=oversized
-        ), mock.patch.object(preview, "_fetch_bytes") as fetch:
+        fetch = mock.Mock(return_value=(self.payload, True))
+        with mock.patch.multiple(
+            preview,
+            _remote_file_size=mock.Mock(return_value=oversized),
+            _fetch_bytes=fetch,
+        ):
             payload = build_preview(self.TAR_URL, "study.tar.gz")
-            fetch.assert_not_called()
+        fetch.assert_called_once_with(self.TAR_URL, preview.TAR_PARTIAL_PREFIX_BYTES)
+        self.assertEqual(payload["kind"], "zip")
+        self.assertTrue(payload["partial_listing"])
+        self.assertEqual(payload["archive_bytes"], oversized)
+        self.assertEqual(payload["prefix_bytes"], len(self.payload))
+        self.assertEqual(payload["archive_format"], "tar.gz")
+        self.assertEqual(
+            sorted(entry["name"] for entry in payload["entries"]),
+            sorted(self.FILES),
+        )
+        # A prefix cannot be extracted from, so no member is offered.
+        for entry in payload["entries"]:
+            self.assertFalse(entry["previewable"])
+
+    def test_oversized_archive_without_a_readable_prefix_reports_the_limit(self) -> None:
+        oversized = MAX_TAR_BYTES * 3
+        with mock.patch.multiple(
+            preview,
+            _remote_file_size=mock.Mock(return_value=oversized),
+            _fetch_bytes=mock.Mock(return_value=(b"not a tar at all" * 100, True)),
+        ):
+            payload = build_preview(self.TAR_URL, "study.tar.gz")
         self.assertEqual(payload["kind"], "unsupported")
         self.assertIn("25 MB", payload["reason"])
         self.assertEqual(payload["archive_bytes"], oversized)
 
-    def test_truncated_download_reports_the_limit(self) -> None:
+    def test_truncated_download_is_listed_partially(self) -> None:
+        """A cut 25 MB stream keeps the members it recovered, without a re-fetch."""
+        fetch = mock.Mock(return_value=(self.payload, True))
         with mock.patch.multiple(
             preview,
             _remote_file_size=mock.Mock(return_value=None),
-            _fetch_bytes=mock.Mock(return_value=(self.payload, True)),
+            _fetch_bytes=fetch,
         ):
             payload = build_preview(self.TAR_URL, "study.tar.gz")
-        self.assertEqual(payload["kind"], "unsupported")
-        self.assertIn("inspection limit", payload["reason"])
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(payload["kind"], "zip")
+        self.assertTrue(payload["partial_listing"])
+        self.assertEqual(payload["archive_bytes"], MAX_TAR_BYTES)
+        self.assertEqual(
+            sorted(entry["name"] for entry in payload["entries"]),
+            sorted(self.FILES),
+        )
 
     def test_damaged_archive_reports_a_reason(self) -> None:
         with _local_archive(b"not a tar at all"):
@@ -1408,7 +1498,24 @@ class MediaPreviewTests(unittest.TestCase):
 
 
 class GeojsonMapTests(unittest.TestCase):
-    """Swiss CRS reprojection and FeatureCollection sampling."""
+    """Projected-CRS reprojection and FeatureCollection sampling."""
+
+    @staticmethod
+    def _crs_point(crs_name, x, y):
+        """One-point FeatureCollection that declares a CRS by name or code."""
+        return json.dumps(
+            {
+                "type": "FeatureCollection",
+                "crs": {"type": "name", "properties": {"name": crs_name}},
+                "features": [
+                    {
+                        "type": "Feature",
+                        "geometry": {"type": "Point", "coordinates": [x, y]},
+                        "properties": {},
+                    }
+                ],
+            }
+        ).encode("utf-8")
 
     @staticmethod
     def _point(x, y):
@@ -1503,8 +1610,8 @@ class GeojsonMapTests(unittest.TestCase):
         self.assertEqual(payload["features_shown"], preview.MAX_GEOJSON_FEATURES)
 
     def test_oversized_geojson_prefix_is_streamed_into_a_map(self) -> None:
-        """A FeatureCollection cut at 5 MB still renders the features it contains."""
-        padding = "x" * 1700
+        """A FeatureCollection cut at 2 MB still renders the features it contains."""
+        padding = "x" * 1000
         features = [
             {
                 "type": "Feature",
@@ -1526,6 +1633,7 @@ class GeojsonMapTests(unittest.TestCase):
         self.assertEqual(payload["kind"], "geojson")
         self.assertNotIn("content", payload)
         self.assertTrue(payload["truncated_preview"])
+        self.assertEqual(payload["byte_limit"], MAX_GEOJSON_BYTES)
         self.assertEqual(payload["features_shown"], MAX_GEOJSON_FEATURES)
         self.assertEqual(len(payload["geojson"]["features"]), MAX_GEOJSON_FEATURES)
         self.assertEqual(payload["geojson"]["features"][0]["properties"]["index"], 0)
@@ -1533,6 +1641,11 @@ class GeojsonMapTests(unittest.TestCase):
             payload["geojson"]["features"][-1]["properties"]["index"],
             MAX_GEOJSON_FEATURES - 1,
         )
+
+    def test_geojson_caps_stay_inside_the_browser_budget(self) -> None:
+        """2 MB and 1 500 features: the map payload the overlay can draw fast."""
+        self.assertEqual(MAX_GEOJSON_BYTES, 2 * 1024 * 1024)
+        self.assertEqual(MAX_GEOJSON_FEATURES, 1500)
 
     def test_truncated_geojson_reaches_the_map_through_build_preview(self) -> None:
         prefix = (
@@ -1567,9 +1680,12 @@ class GeojsonMapTests(unittest.TestCase):
         self.assertNotIn("features_shown", payload)
         self.assertNotIn("feature_count", payload)
 
-
     def test_declared_british_grid_crs_is_not_mistaken_for_swiss_lv03(self) -> None:
-        """``[532949, 179188]`` hits the LV03 ranges but is British National Grid."""
+        """``[532949, 179188]`` hits the LV03 ranges but is British National Grid.
+
+        It must land in London, not in Bern/Thun where the Swiss formulas would
+        put it (~6.5 E / 46.7 N).
+        """
         document = {
             "type": "FeatureCollection",
             "crs": {
@@ -1589,9 +1705,53 @@ class GeojsonMapTests(unittest.TestCase):
         )
         self.assertEqual(payload["kind"], "geojson")
         coordinates = payload["geojson"]["features"][0]["geometry"]["coordinates"]
-        self.assertEqual(coordinates, [532949, 179188])
+        self.assertAlmostEqual(coordinates[0], -0.086, places=2)
+        self.assertAlmostEqual(coordinates[1], 51.497, places=2)
+        self.assertEqual(payload["reprojected_from"], ["EPSG:27700"])
+        self.assertNotIn("unsupported_crs", payload)
+
+    def test_declared_osgb36_crs_transforms_to_london(self) -> None:
+        """Trafalgar Square ``[530034, 180381]`` -> ``lon -0.128, lat 51.508``."""
+        payload = _parse_structured_bytes(
+            self._crs_point(
+                "urn:ogc:def:crs:EPSG::27700", 530034, 180381
+            ),
+            False,
+            ".geojson",
+        )
+        self.assertEqual(payload["kind"], "geojson")
+        coordinates = payload["geojson"]["features"][0]["geometry"]["coordinates"]
+        self.assertAlmostEqual(coordinates[0], -0.128, places=2)
+        self.assertAlmostEqual(coordinates[1], 51.508, places=2)
+        self.assertEqual(payload["reprojected_from"], ["EPSG:27700"])
+        self.assertNotIn("unsupported_crs", payload)
+
+    def test_declared_web_mercator_crs_transforms_to_wgs84(self) -> None:
+        """``EPSG:3857`` metres -> ``lon = x / R``, ``lat = 2 atan(e^(y/R)) - pi/2``."""
+        payload = _parse_structured_bytes(
+            self._crs_point("urn:ogc:def:crs:EPSG::3857", 830000, 5900000),
+            False,
+            ".geojson",
+        )
+        self.assertEqual(payload["kind"], "geojson")
+        coordinates = payload["geojson"]["features"][0]["geometry"]["coordinates"]
+        self.assertAlmostEqual(coordinates[0], 7.456, places=3)
+        self.assertAlmostEqual(coordinates[1], 46.742, places=3)
+        self.assertEqual(payload["reprojected_from"], ["EPSG:3857"])
+        self.assertNotIn("unsupported_crs", payload)
+
+    def test_unknown_projected_crs_is_still_left_untouched(self) -> None:
+        """UTM 32N (``EPSG:32632``) has no built-in inverse: list, never map."""
+        payload = _parse_structured_bytes(
+            self._crs_point("urn:ogc:def:crs:EPSG::32632", 500000, 5800000),
+            False,
+            ".geojson",
+        )
+        self.assertEqual(payload["kind"], "geojson")
+        coordinates = payload["geojson"]["features"][0]["geometry"]["coordinates"]
+        self.assertEqual(coordinates, [500000, 5800000])
         self.assertNotIn("reprojected_from", payload)
-        self.assertIn("27700", payload["unsupported_crs"])
+        self.assertIn("32632", payload["unsupported_crs"])
 
     def test_declared_swiss_crs_still_transforms(self) -> None:
         for crs_name in ("urn:ogc:def:crs:EPSG::2056", "CH1903+ / LV95"):
@@ -1646,6 +1806,22 @@ class GeojsonMapTests(unittest.TestCase):
     def test_truncated_preview_keeps_the_declared_foreign_crs_warning(self) -> None:
         prefix = (
             b'{"type": "FeatureCollection", "crs": {"type": "name", "properties": '
+            b'{"name": "urn:ogc:def:crs:EPSG::32632"}}, "features": ['
+            b'{"type": "Feature", "geometry": {"type": "Point", "coordinates": '
+            b'[500000, 5800000]}, "properties": {}}, {"type": "Feature", "geo'
+        )
+        payload = _parse_structured_bytes(prefix, True, ".geojson")
+        self.assertEqual(payload["kind"], "geojson")
+        self.assertTrue(payload["truncated_preview"])
+        self.assertEqual(payload["features_shown"], 1)
+        coordinates = payload["geojson"]["features"][0]["geometry"]["coordinates"]
+        self.assertEqual(coordinates, [500000, 5800000])
+        self.assertNotIn("reprojected_from", payload)
+        self.assertIn("32632", payload["unsupported_crs"])
+
+    def test_truncated_osgb36_prefix_is_recovered_and_reprojected(self) -> None:
+        prefix = (
+            b'{"type": "FeatureCollection", "crs": {"type": "name", "properties": '
             b'{"name": "urn:ogc:def:crs:EPSG::27700"}}, "features": ['
             b'{"type": "Feature", "geometry": {"type": "Point", "coordinates": '
             b'[532949, 179188]}, "properties": {}}, {"type": "Feature", "geo'
@@ -1654,9 +1830,50 @@ class GeojsonMapTests(unittest.TestCase):
         self.assertEqual(payload["kind"], "geojson")
         self.assertTrue(payload["truncated_preview"])
         self.assertEqual(payload["features_shown"], 1)
+        self.assertEqual(payload["reprojected_from"], ["EPSG:27700"])
+        self.assertNotIn("unsupported_crs", payload)
         coordinates = payload["geojson"]["features"][0]["geometry"]["coordinates"]
-        self.assertEqual(coordinates, [532949, 179188])
-        self.assertIn("27700", payload["unsupported_crs"])
+        self.assertAlmostEqual(coordinates[0], -0.086, places=2)
+        self.assertAlmostEqual(coordinates[1], 51.497, places=2)
+
+
+class PreviewStructureGuardTests(unittest.TestCase):
+    """3Dmol is pinned, and the WebGL guards are exercised offline in node."""
+
+    PREVIEW_JS = config.BASE_DIR / "frontend" / "preview.js"
+    HARNESS = config.BASE_DIR / "tests" / "preview_structure_harness.js"
+
+    def test_3dmol_cdn_url_stays_pinned_to_a_release(self) -> None:
+        """An unpinned ``3dmol/build/...`` path would swap the renderer silently."""
+        source = self.PREVIEW_JS.read_text(encoding="utf-8")
+        match = re.search(r'PREVIEW_3DMOL_URL\s*=\s*"([^"]+)"', source)
+        self.assertIsNotNone(match, "PREVIEW_3DMOL_URL must stay a plain literal")
+        url = match.group(1)
+        self.assertRegex(
+            url,
+            r"^https://cdn\.jsdelivr\.net/npm/3dmol@\d+\.\d+\.\d+/build/3Dmol-min\.js$",
+        )
+
+    def test_leaflet_cdn_urls_stay_pinned_too(self) -> None:
+        """The map tab loads Leaflet from unpkg: the version must be explicit."""
+        source = self.PREVIEW_JS.read_text(encoding="utf-8")
+        self.assertIn("https://unpkg.com/leaflet@1.9.4/dist/leaflet.js", source)
+        self.assertIn("https://unpkg.com/leaflet@1.9.4/dist/leaflet.css", source)
+
+    def test_webgl_guard_harness_passes(self) -> None:
+        """Run the mount guards (no WebGL, 0x0 box, Ni1 labels, teardown)."""
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed; the WebGL guard harness cannot run")
+        result = subprocess.run(
+            [node, str(self.HARNESS)],
+            cwd=config.BASE_DIR,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertIn("preview structure guards: ok", result.stdout)
 
 
 if __name__ == "__main__":

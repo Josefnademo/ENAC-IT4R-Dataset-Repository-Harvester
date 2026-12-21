@@ -5,8 +5,10 @@ of contents of a multi-gigabyte ZIP without downloading the record. This module
 therefore never reads more than a hard byte budget per format, and inspects
 remote ZIP archives through HTTP ``Range`` requests so that only the central
 directory travels over the wire. TAR archives have no directory, so they are
-streamed once under a 25 MB budget instead. A file stored inside either archive
-can be previewed on its own (``inner`` argument): only that member is read.
+streamed once under a 25 MB budget instead; a larger one is sampled from its
+first megabyte so the leading member headers still reach the listing. A file
+stored inside either archive can be previewed on its own (``inner`` argument):
+only that member is read.
 
 ``PREVIEW_REGISTRY`` is the single declarative table mapping every previewable
 extension (or exact basename such as ``Makefile``) to a handler kind and its
@@ -29,10 +31,12 @@ import csv
 import io
 import json
 import logging
+import lzma
 import math
 import re
 import struct
 import tarfile
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
@@ -55,12 +59,13 @@ TABULAR_BYTE_LIMIT = 262144      # 256 KB
 STRUCTURED_BYTE_LIMIT = 1048576  # 1 MB
 TEXT_BYTE_LIMIT = 262144         # 256 KB
 #: GeoJSON is drawn on a Leaflet map, so the map itself — not a text pane — is
-#: what the budget protects: 5 MB covers the large survey exports while the
-#: feature list is sampled separately (:data:`MAX_GEOJSON_FEATURES`).
-MAX_GEOJSON_BYTES = 5 * 1024 * 1024
+#: what the budget protects: 2 MB keeps the parse fast and Leaflet responsive on
+#: large survey exports while the feature list is sampled separately
+#: (:data:`MAX_GEOJSON_FEATURES`).
+MAX_GEOJSON_BYTES = 2 * 1024 * 1024
 #: A FeatureCollection keeps this many features on the map; the rest is reported
 #: by a banner instead of falling back to raw JSON.
-MAX_GEOJSON_FEATURES = 2500
+MAX_GEOJSON_FEATURES = 1500
 MAX_TABLE_ROWS = 100
 MAX_ZIP_ENTRIES = 200
 
@@ -76,6 +81,9 @@ MAX_INNER_XLSX_BYTES = 4 * 1024 * 1024
 #: A TAR archive has no central directory, so the whole (compressed) archive is
 #: streamed once and read in memory: 25 MB is the hard inspection budget.
 MAX_TAR_BYTES = 25 * 1024 * 1024
+#: A TAR above that budget is sampled from its first megabyte only: the leading
+#: member headers travel there, which is enough for a partial listing.
+TAR_PARTIAL_PREFIX_BYTES = 1024 * 1024
 #: A TIFF raster is decoded in pure Python: only files within this budget are
 #: expanded, larger ones report their header card instead.
 MAX_TIFF_INLINE_BYTES = 12 * 1024 * 1024
@@ -110,8 +118,7 @@ _TEXT_EXTENSIONS = (
     ".c", ".cpp", ".h", ".hpp", ".rs", ".go", ".java",
     ".r", ".jl", ".m", ".sql",
     ".cff", ".rmd", ".cs", ".groovy", ".tcl", ".ijm",
-    ".xyz", ".sha256", ".in", ".errors",
-    ".cif", ".pdb",
+    ".sha256", ".in", ".errors",
     ".gitignore", ".env.example",
 )
 
@@ -137,6 +144,12 @@ PREVIEW_REGISTRY: Dict[str, Tuple[str, int]] = {
     ".pdf": ("pdf", MAX_INNER_PDF_BYTES),
     ".tif": ("tiff", MAX_TIFF_INLINE_BYTES),
     ".tiff": ("tiff", MAX_TIFF_INLINE_BYTES),
+    # Molecular structures keep the text viewer but get the 1 MB budget: a
+    # crystal or protein file cut at 256 KB loses most of its atoms. The
+    # overlay draws them in 3D from the same text payload.
+    ".xyz": ("text", STRUCTURED_BYTE_LIMIT),
+    ".pdb": ("text", STRUCTURED_BYTE_LIMIT),
+    ".cif": ("text", STRUCTURED_BYTE_LIMIT),
     # Extensionless files every repository and code archive contains.
     "makefile": ("text", TEXT_BYTE_LIMIT),
     "dockerfile": ("text", TEXT_BYTE_LIMIT),
@@ -169,15 +182,21 @@ HEAD_TIMEOUT = 6
 #: and waiting two minutes would freeze the modal. Failing after 30 s instead
 #: surfaces a clean UI message while the visitor can still download the file.
 PREVIEW_TIMEOUT = 30
+#: Wall-clock budget of one ``_fetch_bytes()`` stream. A trickling CDN can keep
+#: the per-read timeout happy for minutes, so the loop itself stops once this
+#: many seconds have elapsed and keeps whatever already arrived.
+PREVIEW_FETCH_WALL_SECONDS = 20.0
 
 #: Transient failures of a pooled keep-alive socket: the CDN closes it while
-#: idle (connect/read error) or hands out a socket that is already dead.
+#: idle (connect error) or hands out a socket that is already dead.
 #: ``raise_on_status=False`` keeps real HTTP errors visible to the callers
-#: instead of burning the retry budget on them.
+#: instead of burning the retry budget on them. ``read=0`` because a read retry
+#: silently re-downloads a multi-megabyte stream: a mid-stream failure is
+#: salvaged from the bytes already in memory instead (:func:`_fetch_bytes`).
 RETRY_POLICY = Retry(
     total=2,
     connect=2,
-    read=1,
+    read=0,
     backoff_factor=0.25,
     allowed_methods=frozenset(["GET", "HEAD"]),
     raise_on_status=False,
@@ -390,7 +409,16 @@ def _fetch_bytes(url: str, limit: int) -> Tuple[bytes, bool]:
     The request asks for ``limit + 1`` bytes through a Range header, so the
     repository sends only the preview window; a server that ignores Range still
     cannot push more than one extra chunk into memory.
+
+    A stream that dies half-way (``ChunkedEncodingError`` / ``ConnectionError``)
+    or that trickles past :data:`PREVIEW_FETCH_WALL_SECONDS` keeps the megabytes
+    that already arrived and reports them truncated, so a three-minute
+    ``IncompleteRead`` becomes a partial preview instead of a red error. Only a
+    transfer that delivered nothing at all raises :class:`PreviewError`.
     """
+    buffer = bytearray()
+    deadline = time.monotonic() + PREVIEW_FETCH_WALL_SECONDS
+    interruption = ""
     try:
         response = _session_get(
             url,
@@ -411,7 +439,6 @@ def _fetch_bytes(url: str, limit: int) -> Tuple[bytes, bool]:
             )
         try:
             response.raise_for_status()
-            buffer = bytearray()
             for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
                 if not chunk:
                     continue
@@ -419,11 +446,29 @@ def _fetch_bytes(url: str, limit: int) -> Tuple[bytes, bool]:
                 if len(buffer) > limit:
                     del buffer[limit:]
                     return bytes(buffer), True
-            return bytes(buffer), False
+                if time.monotonic() > deadline:
+                    interruption = "the wall-clock deadline"
+                    break
         finally:
             response.close()
+    except (
+        requests.exceptions.ChunkedEncodingError,
+        requests.exceptions.ConnectionError,
+    ) as exc:
+        interruption = str(exc) or type(exc).__name__
     except requests.RequestException as exc:
         raise PreviewError(f"cannot fetch remote file: {exc}", 502) from exc
+    if not interruption:
+        return bytes(buffer), False
+    if not buffer:
+        raise PreviewError(f"cannot fetch remote file: {interruption}", 502)
+    logger.info(
+        "Partial preview read of %s after %s: kept %d byte(s)",
+        url,
+        interruption,
+        len(buffer),
+    )
+    return bytes(buffer), True
 
 
 def _decode(raw: bytes) -> str:
@@ -727,6 +772,8 @@ def _parse_notebook_bytes(raw: bytes, truncated: bool) -> Dict[str, Any]:
 #: far beyond what a Leaflet preview at country scale needs. Swiss datasets are
 #: stored in metres (LV95: easting ~2.7 M, northing ~1.2 M; LV03: ~600 k/~200 k),
 #: so plotting them as lon/lat would put the map in the Atlantic off Africa.
+#: Web Mercator (``EPSG:3857``) and the British National Grid (``EPSG:27700``)
+#: get the same treatment when a document declares them explicitly.
 SWISS_LV95_BOUNDS = ((2480000.0, 2840000.0), (1070000.0, 1300000.0))
 SWISS_LV03_BOUNDS = ((480000.0, 840000.0), (70000.0, 300000.0))
 #: LV95 keeps the LV03 metres but adds a 2 000 000 / 1 000 000 offset, so the
@@ -767,42 +814,174 @@ def _swiss_epsg(easting: float, northing: float) -> str:
     return ""
 
 
-def _reproject_positions(node: Any, found: set) -> None:
-    """Rewrite every ``[easting, northing]`` pair of one coordinates array."""
+#: Web Mercator (``EPSG:3857``) is a sphere of this radius, so the inverse is exact.
+WEB_MERCATOR_RADIUS = 6378137.0
+#: British National Grid (``EPSG:27700``): Airy 1830 ellipsoid, transverse
+#: Mercator on 49 N / 2 W, then the 7-parameter Helmert shift to WGS84. Good to
+#: a few metres, far beyond what a Leaflet preview needs.
+OSGB_AIRY_A = 6377563.396
+OSGB_AIRY_B = 6356256.909
+OSGB_FALSE_EASTING = 400000.0
+OSGB_FALSE_NORTHING = -100000.0
+OSGB_SCALE = 0.9996012717
+OSGB_ORIGIN_LAT = math.radians(49.0)
+OSGB_ORIGIN_LON = math.radians(-2.0)
+OSGB_HELMERT_SHIFT = (446.448, -125.157, 542.060)  # metres
+OSGB_HELMERT_ROTATION = (0.1502, 0.2470, 0.8421)   # arc-seconds
+OSGB_HELMERT_SCALE = -20.4894e-6                   # parts per million
+WGS84_SEMI_MAJOR = 6378137.0
+WGS84_SEMI_MINOR = 6356752.314
+
+
+def _web_mercator_to_wgs84(easting: float, northing: float) -> Tuple[float, float]:
+    """``EPSG:3857`` metres -> ``(lat, lon)`` degrees (spherical inverse)."""
+    longitude = easting / WEB_MERCATOR_RADIUS * 180.0 / math.pi
+    latitude = (
+        2.0 * math.atan(math.exp(northing / WEB_MERCATOR_RADIUS)) - math.pi / 2.0
+    ) * 180.0 / math.pi
+    return latitude, longitude
+
+
+def _osgb36_to_wgs84(easting: float, northing: float) -> Tuple[float, float]:
+    """``EPSG:27700`` metres -> ``(lat, lon)`` degrees on WGS84.
+
+    Inverse transverse Mercator on the Airy 1830 ellipsoid followed by the
+    standard 7-parameter Helmert transform, accurate to a few metres.
+    """
+    a, b = OSGB_AIRY_A, OSGB_AIRY_B
+    e2 = 1.0 - (b * b) / (a * a)
+    n = (a - b) / (a + b)
+    n2, n3 = n * n, n * n * n
+    latitude = OSGB_ORIGIN_LAT
+    meridian = 0.0
+    while northing - OSGB_FALSE_NORTHING - meridian >= 0.00001:
+        latitude = (
+            (northing - OSGB_FALSE_NORTHING - meridian) / (a * OSGB_SCALE)
+            + latitude
+        )
+        ma = (1.0 + n + 1.25 * n2 + 1.25 * n3) * (latitude - OSGB_ORIGIN_LAT)
+        mb = (
+            3.0 * n + 3.0 * n2 + 2.625 * n3
+        ) * math.sin(latitude - OSGB_ORIGIN_LAT) * math.cos(
+            latitude + OSGB_ORIGIN_LAT
+        )
+        mc = (
+            1.875 * n2 + 1.875 * n3
+        ) * math.sin(2.0 * (latitude - OSGB_ORIGIN_LAT)) * math.cos(
+            2.0 * (latitude + OSGB_ORIGIN_LAT)
+        )
+        md = (
+            35.0 / 24.0 * n3
+        ) * math.sin(3.0 * (latitude - OSGB_ORIGIN_LAT)) * math.cos(
+            3.0 * (latitude + OSGB_ORIGIN_LAT)
+        )
+        meridian = b * OSGB_SCALE * (ma - mb + mc - md)
+
+    sin_lat, cos_lat = math.sin(latitude), math.cos(latitude)
+    tan_lat = math.tan(latitude)
+    nu = a * OSGB_SCALE / math.sqrt(1.0 - e2 * sin_lat * sin_lat)
+    rho = a * OSGB_SCALE * (1.0 - e2) / (1.0 - e2 * sin_lat * sin_lat) ** 1.5
+    eta2 = nu / rho - 1.0
+    d_e = easting - OSGB_FALSE_EASTING
+    vii = tan_lat / (2.0 * rho * nu)
+    viii = tan_lat * (5.0 + 3.0 * tan_lat ** 2 + eta2 - 9.0 * tan_lat ** 2 * eta2) / (
+        24.0 * rho * nu ** 3
+    )
+    ix = tan_lat * (61.0 + 90.0 * tan_lat ** 2 + 45.0 * tan_lat ** 4) / (
+        720.0 * rho * nu ** 5
+    )
+    x = 1.0 / (cos_lat * nu)
+    xi = (nu / rho + 2.0 * tan_lat ** 2) / (6.0 * cos_lat * nu ** 3)
+    xii = (5.0 + 28.0 * tan_lat ** 2 + 24.0 * tan_lat ** 4) / (
+        120.0 * cos_lat * nu ** 5
+    )
+    xiia = (
+        61.0 + 662.0 * tan_lat ** 2 + 1320.0 * tan_lat ** 4 + 720.0 * tan_lat ** 6
+    ) / (5040.0 * cos_lat * nu ** 7)
+    latitude = latitude - vii * d_e ** 2 + viii * d_e ** 4 - ix * d_e ** 6
+    longitude = (
+        OSGB_ORIGIN_LON + x * d_e - xi * d_e ** 3 + xii * d_e ** 5 - xiia * d_e ** 7
+    )
+
+    # Helmert OSGB36 -> WGS84 on cartesian coordinates.
+    sin_lat, cos_lat = math.sin(latitude), math.cos(latitude)
+    nu = a / math.sqrt(1.0 - e2 * sin_lat * sin_lat)
+    x1 = nu * cos_lat * math.cos(longitude)
+    y1 = nu * cos_lat * math.sin(longitude)
+    z1 = nu * (1.0 - e2) * sin_lat
+    tx, ty, tz = OSGB_HELMERT_SHIFT
+    rx, ry, rz = (math.radians(value / 3600.0) for value in OSGB_HELMERT_ROTATION)
+    scale = 1.0 + OSGB_HELMERT_SCALE
+    x2 = tx + scale * x1 - rz * y1 + ry * z1
+    y2 = ty + rz * x1 + scale * y1 - rx * z1
+    z2 = tz - ry * x1 + rx * y1 + scale * z1
+
+    e2_wgs = 1.0 - (WGS84_SEMI_MINOR * WGS84_SEMI_MINOR) / (
+        WGS84_SEMI_MAJOR * WGS84_SEMI_MAJOR
+    )
+    p = math.hypot(x2, y2)
+    latitude = math.atan2(z2, p * (1.0 - e2_wgs))
+    for _ in range(4):
+        nu = WGS84_SEMI_MAJOR / math.sqrt(1.0 - e2_wgs * math.sin(latitude) ** 2)
+        latitude = math.atan2(z2 + e2_wgs * nu * math.sin(latitude), p)
+    return math.degrees(latitude), math.degrees(math.atan2(y2, x2))
+
+
+def _reproject_positions(
+    node: Any, found: set, code: str = "", convert: Any = None
+) -> None:
+    """Rewrite every ``[easting, northing]`` pair of one coordinates array.
+
+    With a declared ``convert`` (``(easting, northing) -> (lat, lon)`` reported
+    as ``code``) every position is transformed; without one, Swiss LV95/LV03
+    metres are still recognised per point, exactly as before.
+    """
     if not isinstance(node, list) or not node:
         return
     head = node[0]
     if isinstance(head, (int, float)) and not isinstance(head, bool):
         if len(node) >= 2 and isinstance(node[1], (int, float)):
             easting, northing = float(node[0]), float(node[1])
-            code = _swiss_epsg(easting, northing)
-            if code:
-                if code == "EPSG:2056":
+            if convert is None:
+                detected = _swiss_epsg(easting, northing)
+                if not detected:
+                    return
+                if detected == "EPSG:2056":
                     easting -= SWISS_LV95_OFFSET[0]
                     northing -= SWISS_LV95_OFFSET[1]
                 latitude, longitude = _ch1903_to_wgs84(easting, northing)
-                node[0], node[1] = longitude, latitude
-                found.add(code)
+                code = detected
+            else:
+                latitude, longitude = convert(easting, northing)
+            node[0], node[1] = longitude, latitude
+            found.add(code)
         return
     for child in node:
-        _reproject_positions(child, found)
+        _reproject_positions(child, found, code, convert)
 
 
-def _reproject_geometry(geometry: Any, found: set) -> None:
+def _reproject_geometry(
+    geometry: Any, found: set, code: str = "", convert: Any = None
+) -> None:
     """Reproject one geometry, recursing into a ``GeometryCollection``."""
     if not isinstance(geometry, dict):
         return
     if geometry.get("type") == "GeometryCollection":
         for child in geometry.get("geometries") or []:
-            _reproject_geometry(child, found)
+            _reproject_geometry(child, found, code, convert)
         return
-    _reproject_positions(geometry.get("coordinates"), found)
+    _reproject_positions(geometry.get("coordinates"), found, code, convert)
 
 
 #: EPSG codes the Swisstopo approximate formulas can transform, and the names
 #: that identify the same datum when a file declares ``CH1903`` instead of a code.
 SWISS_CRS_CODES = frozenset({"2056", "21781"})
 SWISS_CRS_NAMES = ("ch1903", "lv95", "lv03", "swiss")
+#: Declared projected CRS codes/names with an exact built-in inverse.
+WEB_MERCATOR_CRS_CODES = frozenset({"3857"})
+WEB_MERCATOR_CRS_NAMES = ("web mercator", "pseudo-mercator")
+OSGB_CRS_CODES = frozenset({"27700"})
+OSGB_CRS_NAMES = ("osgb36", "british national grid")
 #: Declared CRS names whose coordinates are **already** longitude/latitude:
 #: nothing to transform and no warning to show, even though the code is not Swiss.
 GEOGRAPHIC_CRS_CODES = frozenset({"4326", "4258", "4979"})
@@ -835,7 +1014,9 @@ def _geojson_crs_name(geojson: Dict[str, Any]) -> str:
 
 
 def _classify_geojson_crs(name: str) -> str:
-    """``"none"``, ``"swiss"``, ``"geographic"`` or ``"foreign"`` for one CRS name."""
+    """``"none"``, ``"swiss"``, ``"webmercator"``, ``"osgb36"``, ``"geographic"``
+    or ``"foreign"`` for one CRS name.
+    """
     if not name:
         return "none"
     folded = name.casefold()
@@ -844,6 +1025,14 @@ def _classify_geojson_crs(name: str) -> str:
     codes = set(_CRS_DIGITS_RE.findall(folded))
     if codes & SWISS_CRS_CODES:
         return "swiss"
+    if codes & WEB_MERCATOR_CRS_CODES or any(
+        marker in folded for marker in WEB_MERCATOR_CRS_NAMES
+    ):
+        return "webmercator"
+    if codes & OSGB_CRS_CODES or any(
+        marker in folded for marker in OSGB_CRS_NAMES
+    ):
+        return "osgb36"
     if codes & GEOGRAPHIC_CRS_CODES or any(
         marker in folded for marker in GEOGRAPHIC_CRS_NAMES
     ):
@@ -851,19 +1040,17 @@ def _classify_geojson_crs(name: str) -> str:
     return "foreign"
 
 
-def _transform_swiss_geojson(
-    geojson: Dict[str, Any],
-) -> Tuple[List[str], str]:
-    """Project Swiss LV95/LV03 geometries to WGS84 in place.
+def _transform_geojson(geojson: Dict[str, Any]) -> Tuple[List[str], str]:
+    """Project declared projected geometries to WGS84 in place.
 
-    Returns ``(reprojected_codes, unsupported_crs)``. The conversion only runs
-    when the document declares no CRS or declares a Swiss one (``2056`` /
-    ``21781`` / ``CH1903``): a British National Grid ``EPSG::27700`` dataset
-    stores ``[532949, 179188]``, which falls inside the Swiss LV03 metre ranges
-    by accident, so an explicit foreign CRS is never rewritten — its name is
-    returned instead so the viewer can explain why the map is not authoritative.
-    A geographic declaration (``CRS84``, ``EPSG:4326``) needs no warning: the
-    coordinates are already what Leaflet expects.
+    Returns ``(reprojected_codes, unsupported_crs)``. Only the CRS this module
+    has an inverse for are rewritten: Swiss LV95/LV03 (``2056`` / ``21781`` /
+    ``CH1903``, also recognised per point when the document declares no CRS),
+    Web Mercator (``3857``) and the British National Grid (``27700``) when a
+    document declares them explicitly. Any other declared projected CRS is never
+    guessed — its name is returned instead so the viewer can explain why the map
+    is not authoritative. A geographic declaration (``CRS84``, ``EPSG:4326``)
+    needs no warning: the coordinates are already what Leaflet expects.
     """
     crs_name = _geojson_crs_name(geojson)
     declared = _classify_geojson_crs(crs_name)
@@ -873,6 +1060,12 @@ def _transform_swiss_geojson(
         return [], ""
 
     found: set = set()
+    code = ""
+    convert = None
+    if declared == "webmercator":
+        code, convert = "EPSG:3857", _web_mercator_to_wgs84
+    elif declared == "osgb36":
+        code, convert = "EPSG:27700", _osgb36_to_wgs84
 
     def visit(node: Any) -> None:
         if not isinstance(node, dict):
@@ -882,9 +1075,9 @@ def _transform_swiss_geojson(
             for feature in node.get("features") or []:
                 visit(feature)
         elif node_type == "Feature":
-            _reproject_geometry(node.get("geometry"), found)
+            _reproject_geometry(node.get("geometry"), found, code, convert)
         else:
-            _reproject_geometry(node, found)
+            _reproject_geometry(node, found, code, convert)
 
     visit(geojson)
     return sorted(found), ""
@@ -900,7 +1093,7 @@ def _geojson_payload(
         payload["feature_count"] = len(features)
         payload["features_shown"] = MAX_GEOJSON_FEATURES
         geojson["features"] = features[:MAX_GEOJSON_FEATURES]
-    reprojected, unsupported_crs = _transform_swiss_geojson(geojson)
+    reprojected, unsupported_crs = _transform_geojson(geojson)
     if reprojected:
         payload["reprojected_from"] = reprojected
     if unsupported_crs:
@@ -908,6 +1101,10 @@ def _geojson_payload(
     if truncated_preview:
         payload["features_shown"] = len(geojson.get("features") or [])
         payload["truncated_preview"] = True
+        # The recovered payload never took the ``truncated`` path through
+        # ``_build_preview_payload()``, so the budget is attached here: the
+        # viewer banner formats it instead of hardcoding the map limit.
+        payload["byte_limit"] = MAX_GEOJSON_BYTES
     return payload
 
 
@@ -932,8 +1129,9 @@ def _recover_geojson_collection(
 ) -> Optional[Dict[str, Any]]:
     """Rebuild a FeatureCollection from a GeoJSON buffer cut by the byte budget.
 
-    A 40 MB FeatureCollection truncated at 5 MB can never be valid JSON, yet its
-    ``"features": [`` array is a flat list of objects: scanning it with
+    A 40 MB FeatureCollection truncated at :data:`MAX_GEOJSON_BYTES` can never be
+    valid JSON, yet its ``"features": [`` array is a flat list of objects:
+    scanning it with
     ``json.JSONDecoder().raw_decode()`` recovers every **complete** Feature before
     the cut (up to :data:`MAX_GEOJSON_FEATURES`), so a massive file still reaches
     the Leaflet map instead of degrading to a text dump. ``type`` and ``crs``
@@ -984,16 +1182,18 @@ def _parse_structured_bytes(
 
     A `.geojson` cut at the byte budget can never be parsed as one JSON document,
     so its ``"features"`` array is scanned incrementally instead
-    (:func:`_recover_geojson_collection`): a 40 MB FeatureCollection truncated at
-    5 MB still renders on the map with the features recovered before the cut and
-    a ``truncated_preview`` banner. Only a file that yields no complete Feature at
-    all falls back to text, flagged with ``geojson_truncated`` so the viewer can
-    explain that the map preview limit — not the file — is what hides the geometry.
+    (:func:`_recover_geojson_collection`): a FeatureCollection truncated at
+    :data:`MAX_GEOJSON_BYTES` still renders on the map with the features recovered
+    before the cut and a ``truncated_preview`` banner. Only a file that yields no
+    complete Feature at all falls back to text, flagged with ``geojson_truncated``
+    so the viewer can explain that the map preview limit — not the file — is what
+    hides the geometry.
 
     A parsed GeoJSON is additionally sampled to :data:`MAX_GEOJSON_FEATURES`
     features and reprojected when its coordinates are Swiss LV95/LV03 metres (and
-    the document declares no other CRS), so both a 4 000-polygon survey export and
-    a Swisstopo dataset still reach the Leaflet map.
+    the document declares no other CRS), or when it declares Web Mercator or the
+    British National Grid, so both a 4 000-polygon survey export and a Swisstopo
+    dataset still reach the Leaflet map.
     """
     text = _decode(raw)
     try:
@@ -1045,7 +1245,7 @@ def _build_preview_payload(payload: Dict[str, Any], limit: int) -> Dict[str, Any
     """Attach the byte budget to a payload the byte limit actually cut.
 
     The viewer derives its truncation banner from ``byte_limit`` instead of
-    hardcoding "256 KB", so a text file (256 KB) and a GeoJSON document (5 MB)
+    hardcoding "256 KB", so a text file (256 KB) and a GeoJSON document (2 MB)
     both report the number that really applies. Complete payloads carry no
     budget at all: nothing was dropped, so there is nothing to explain.
     """
@@ -1824,6 +2024,81 @@ def _tar_members(raw: bytes) -> List[tarfile.TarInfo]:
         return [info for info in archive.getmembers() if info.isfile()]
 
 
+def _tar_prefix_members(raw: bytes) -> List[tarfile.TarInfo]:
+    """Regular-file headers recoverable from the prefix of a huge TAR.
+
+    ``getmembers()`` raises on EOF and throws away everything it already parsed,
+    so the archive is walked member by member instead: the sequential streaming
+    mode (``r|*``) hands out each header as soon as it has been read, and a
+    truncated stream stops the loop while keeping every entry collected so far.
+    """
+    members: List[tarfile.TarInfo] = []
+    try:
+        archive = tarfile.open(fileobj=io.BytesIO(raw), mode="r|*")
+    except (
+        tarfile.TarError,
+        EOFError,
+        OSError,
+        zlib.error,
+        lzma.LZMAError,
+    ) as exc:
+        logger.info("TAR prefix scan failed: %s", exc)
+        return members
+    try:
+        while len(members) < MAX_ZIP_ENTRIES:
+            member = archive.next()
+            if member is None:
+                break
+            if member.isfile():
+                members.append(member)
+    except (
+        tarfile.TarError,
+        EOFError,
+        OSError,
+        zlib.error,
+        lzma.LZMAError,
+    ) as exc:
+        logger.info("TAR prefix scan kept %d entr(ies): %s", len(members), exc)
+    finally:
+        archive.close()
+    return members
+
+
+def _oversized_tar_payload(
+    raw: bytes, size: Optional[int], archive_format: str
+) -> Dict[str, Any]:
+    """Partial listing built from the leading prefix of an oversized TAR.
+
+    TAR has no central directory, so a multi-gigabyte archive cannot be listed
+    remotely — but the headers of its first members travel in the first
+    :data:`TAR_PARTIAL_PREFIX_BYTES` bytes. The streaming scan recovers what it
+    can and flags ``partial_listing``; every entry stays non-previewable because
+    extracting a member needs the whole stream. A prefix that yields nothing
+    (solid ``.tar.xz``, damaged file) degrades to the plain oversize notice.
+    """
+    members = _tar_prefix_members(raw)
+    if not members:
+        return {
+            "kind": "unsupported",
+            "reason": _oversized_archive_reason(size),
+            "archive_bytes": size,
+        }
+    entries = [_archive_entry(info.name, int(info.size)) for info in members]
+    for entry in entries:
+        entry["previewable"] = False
+    return {
+        "kind": "zip",
+        "archive_format": archive_format,
+        "entry_count": len(members),
+        "entries": entries,
+        "partial_listing": True,
+        # A failed HEAD probe still bounds the archive from below by the budget
+        # the read was cut at, so the banner can always name a size.
+        "archive_bytes": size or MAX_TAR_BYTES,
+        "prefix_bytes": len(raw),
+    }
+
+
 def _preview_tar(url: str, filename: str) -> Dict[str, Any]:
     """List a remote TAR archive under the 25 MB inspection budget.
 
@@ -1831,22 +2106,19 @@ def _preview_tar(url: str, filename: str) -> Dict[str, Any]:
     streamed once and expanded from memory (never written to disk), which is why
     a 25 MB ceiling exists. The payload is the ZIP listing payload — same
     ``kind``, same rows, same member preview — so the overlay renders it with the
-    very same table, filter and breadcrumb.
+    very same table, filter and breadcrumb. Above that budget only the first
+    :data:`TAR_PARTIAL_PREFIX_BYTES` are read, which still recovers the leading
+    member headers (:func:`_oversized_tar_payload`).
     """
     size = _remote_file_size(url)
+    archive_format = file_extension(filename).lstrip(".") or "tar"
     if size and size > MAX_TAR_BYTES:
-        return {
-            "kind": "unsupported",
-            "reason": _oversized_archive_reason(size),
-            "archive_bytes": size,
-        }
+        raw, _truncated = _fetch_bytes(url, TAR_PARTIAL_PREFIX_BYTES)
+        return _oversized_tar_payload(raw, size, archive_format)
     raw, truncated = _fetch_bytes(url, MAX_TAR_BYTES)
     if truncated:
-        return {
-            "kind": "unsupported",
-            "reason": _oversized_archive_reason(size),
-            "archive_bytes": size or MAX_TAR_BYTES,
-        }
+        # The 25 MB buffer is already in memory: scanning it costs no request.
+        return _oversized_tar_payload(raw, size, archive_format)
     try:
         members = _tar_members(raw)
     except (tarfile.TarError, OSError, EOFError) as exc:
@@ -1854,7 +2126,7 @@ def _preview_tar(url: str, filename: str) -> Dict[str, Any]:
         return {"kind": "unsupported", "reason": BAD_TAR_REASON}
     return {
         "kind": "zip",
-        "archive_format": file_extension(filename).lstrip(".") or "tar",
+        "archive_format": archive_format,
         "entry_count": len(members),
         "entries": [
             _archive_entry(info.name, int(info.size))
