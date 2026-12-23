@@ -32,9 +32,40 @@ var state = {
   logsCursor: 0,
   busy: false,
   generatedAt: null,
+  /* Provenance partition of the whole database, published by /api/data. */
+  partition: null,
+  /* Organisational filters: one value per unit dimension. */
+  org: { faculty: "", institute: "", unit: "", unitType: "", unitStatus: "" },
+  /* Registry snapshot metadata (never the units themselves), from /api/data; a
+     live harvest reports it too, and a payload that omits the key keeps it. */
+  orgunits: null,
   /* Previewable extensions/basenames delivered by /api/data (backend registry). */
   previewExtensions: []
 };
+
+/* ------------------------------------------------- organisational filters */
+/* A record is mapped to an EPFL unit by the backend from the strings it
+   publishes (``orgunit_matches``, ``match_method``, ``match_status``:
+   ``mapped`` to a unit, ``epfl_only`` when only the EPFL root answered,
+   ``unresolved`` for an external or unidentified affiliation). An unmapped
+   record is still listed: it is selected by the explicit ``External /
+   Unmapped`` option rather than being dropped or guessed into a lab. Options
+   are built from the units the stored records actually matched. */
+var ORG_UNMAPPED = "__unmapped__";
+var ORG_NONE = "__none__";
+/* The registry root (EPFL itself). Every EPFL record matches it, so it names no
+   unit: the card never shows it as a badge. */
+var ORG_ROOT_ACRONYM = "EPFL";
+
+var ORG_DIMENSIONS = [
+  { key: "faculty", el: "orgFaculty", field: "faculty", noneLabel: "No faculty / root level" },
+  { key: "institute", el: "orgInstitute", field: "institute", noneLabel: "No institute" },
+  { key: "unit", el: "orgUnit", field: "acronym", noneLabel: "Unit not reported" },
+  { key: "unitType", el: "orgUnitType", field: "unit_type", noneLabel: "Type not reported" },
+  { key: "unitStatus", el: "orgUnitStatus", field: "active", noneLabel: "Status not reported" }
+];
+
+var orgOptionCache = {};
 
 var els = {};
 
@@ -55,6 +86,60 @@ function escapeHtml(value) {
 function isMergedRecord(item) {
   var keys = asArray(item && item.source_keys);
   return keys.indexOf("infoscience") !== -1 && keys.indexOf("zenodo") !== -1;
+}
+
+/* Provenance partition. Every stored record falls into exactly one bucket, the
+   same four the backend counts (models.source_bucket), so a total always equals
+   the sum of its buckets. */
+var SOURCE_BUCKETS = ["zenodo_only", "infoscience_only", "merged_both", "other_or_unknown"];
+
+function sourceBucket(item) {
+  var keys = asArray(item && item.source_keys);
+  var hasZenodo = false;
+  var hasInfoscience = false;
+  for (var i = 0; i < keys.length; i += 1) {
+    if (keys[i] === "zenodo") {
+      hasZenodo = true;
+    } else if (keys[i] === "infoscience") {
+      hasInfoscience = true;
+    } else {
+      return "other_or_unknown";
+    }
+  }
+  if (hasZenodo && hasInfoscience) {
+    return "merged_both";
+  }
+  if (hasZenodo) {
+    return "zenodo_only";
+  }
+  if (hasInfoscience) {
+    return "infoscience_only";
+  }
+  return "other_or_unknown";
+}
+
+/** Partition a list of records: ``stored_total`` is its length, nothing else. */
+function partitionOf(items) {
+  var counts = { stored_total: items.length };
+  for (var i = 0; i < SOURCE_BUCKETS.length; i += 1) {
+    counts[SOURCE_BUCKETS[i]] = 0;
+  }
+  for (var j = 0; j < items.length; j += 1) {
+    counts[sourceBucket(items[j])] += 1;
+  }
+  counts.zenodo_total = counts.zenodo_only + counts.merged_both;
+  counts.infoscience_total = counts.infoscience_only + counts.merged_both;
+  return counts;
+}
+
+/** UTC "YYYY-MM-DD HH:MM UTC" of an ISO timestamp; unparseable text is kept. */
+function formatTimestamp(value) {
+  var text = String(value === null || value === undefined ? "" : value);
+  var parsed = new Date(text);
+  if (!text || isNaN(parsed.getTime())) {
+    return text;
+  }
+  return parsed.toISOString().slice(0, 16).replace("T", " ") + " UTC";
 }
 
 /** True for EPFL Infoscience handle DOIs, whose doi.org link lands on the record page. */
@@ -209,7 +294,15 @@ function init() {
     emptyCopy: $("empty-copy"),
     resultCount: $("result-count"),
     windowLabel: $("window-label"),
-    resultsMeta: $("results-meta"),
+    viewMeta: $("view-meta"),
+    dbMeta: $("db-meta"),
+    orgFaculty: $("filter-faculty"),
+    orgInstitute: $("filter-institute"),
+    orgUnit: $("filter-unit"),
+    orgUnitType: $("filter-unit-type"),
+    orgUnitStatus: $("filter-unit-status"),
+    orgHint: $("org-hint"),
+    orgActiveCount: $("org-active-count"),
     metricRecords: $("metric-records"),
     metricLabs: $("metric-labs"),
     metricNew: $("metric-new"),
@@ -277,6 +370,19 @@ function bindEvents() {
     state.toggles.sync = els.toggleSync.checked;
     render();
   });
+
+  for (var i = 0; i < ORG_DIMENSIONS.length; i += 1) {
+    (function (dimension) {
+      var select = els[dimension.el];
+      if (!select) {
+        return;
+      }
+      select.addEventListener("change", function () {
+        state.org[dimension.key] = select.value;
+        render();
+      });
+    })(ORG_DIMENSIONS[i]);
+  }
 
   els.runButton.addEventListener("click", runHarvest);
   els.exportCsv.addEventListener("click", exportCsv);
@@ -415,12 +521,29 @@ function buildHaystack(item) {
     asArray(item.funding),
     asArray(item.keywords)
   );
+  /* The registry annotation is searchable too: a Zenodo row whose raw
+     affiliation is only ``MACE`` is found by ``ENAC`` or ``IIE`` because the
+     derived match names its faculty, institute and path. */
+  parts = parts.concat(orgunitMatchParts(item));
   var files = item.file_summary || {};
   if (files.total_human) {
     parts.push(files.total_human);
   }
   parts = parts.concat(asArray(files.extensions));
   return parts.join(" ").toLowerCase();
+}
+
+/** Derived unit fields of one record, for search only (never stored or shown
+    in place of the raw affiliations and parent units). */
+function orgunitMatchParts(item) {
+  var matches = asArray(item && item.orgunit_matches);
+  var parts = [];
+  for (var i = 0; i < matches.length; i += 1) {
+    var match = matches[i] || {};
+    parts.push(match.faculty, match.institute, match.acronym, match.name, match.unit_type);
+    parts = parts.concat(asArray(match.path));
+  }
+  return parts;
 }
 
 function prepareItem(item) {
@@ -446,6 +569,13 @@ function applyPayload(payload) {
   }
   if (Array.isArray(payload.preview_extensions)) {
     state.previewExtensions = payload.preview_extensions;
+  }
+  state.partition = payload.partition || null;
+  /* A payload without the key (an older backend, a partial fixture) must never
+     blank a loaded registry: only an explicit value - a summary or ``null`` -
+     replaces it, so the Organisation filters survive a live harvest. */
+  if (payload.orgunits !== undefined) {
+    state.orgunits = payload.orgunits || null;
   }
   state.generatedAt = payload.generated_at || new Date().toISOString();
 
@@ -640,10 +770,82 @@ function inWindow(dateIso) {
   return true;
 }
 
+/** True when the record belongs to an ENAC unit, from the registry match first
+    (a Zenodo record whose affiliation names an ENAC lab counts too), then from
+    the Infoscience parent-org list the scraper stored. */
 function hasEnacUnit(item) {
+  var matches = asArray(item.orgunit_matches);
+  for (var i = 0; i < matches.length; i += 1) {
+    var match = matches[i];
+    if (String(match.faculty || "").toUpperCase() === "ENAC") {
+      return true;
+    }
+    var path = asArray(match.path);
+    for (var j = 0; j < path.length; j += 1) {
+      if (String(path[j]).toUpperCase() === "ENAC") {
+        return true;
+      }
+    }
+  }
   var orgs = asArray(item.parent_orgs);
-  for (var i = 0; i < orgs.length; i += 1) {
-    if (String(orgs[i]).toUpperCase().indexOf("ENAC") !== -1) {
+  for (var k = 0; k < orgs.length; k += 1) {
+    if (String(orgs[k]).toUpperCase().indexOf("ENAC") !== -1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Value of one match along one organisational dimension. */
+function orgValueOf(match, dimension) {
+  if (dimension.key === "unitStatus") {
+    if (match.active === true) {
+      return "active";
+    }
+    if (match.active === false) {
+      return "inactive";
+    }
+    return ORG_NONE;
+  }
+  var value = match[dimension.field];
+  return value === null || value === undefined || value === "" ? ORG_NONE : String(value);
+}
+
+/** Every organisational filter must pass, and they must pass on ONE matched
+    unit: a record is matched to a concrete unit, never assembled out of two
+    entries. `faculty = EPFL` + `unitType = LABO` must stay empty instead of
+    pulling in a lab whose faculty is ENAC because the root `EPFL` entry
+    supplied the faculty. `External / Unmapped` means the record has no match
+    at all, so it cannot be combined with a unit dimension. */
+function passesOrgFilters(item) {
+  var matches = asArray(item.orgunit_matches);
+  var unitDims = [];
+  var i;
+  for (i = 0; i < ORG_DIMENSIONS.length; i += 1) {
+    var wanted = state.org[ORG_DIMENSIONS[i].key];
+    if (!wanted) {
+      continue;
+    }
+    if (wanted === ORG_UNMAPPED) {
+      if (matches.length) {
+        return false;
+      }
+      continue;
+    }
+    unitDims.push(ORG_DIMENSIONS[i]);
+  }
+  if (!unitDims.length) {
+    return true;
+  }
+  for (i = 0; i < matches.length; i += 1) {
+    var sameEntry = true;
+    for (var j = 0; j < unitDims.length; j += 1) {
+      if (orgValueOf(matches[i], unitDims[j]) !== state.org[unitDims[j].key]) {
+        sameEntry = false;
+        break;
+      }
+    }
+    if (sameEntry) {
       return true;
     }
   }
@@ -661,6 +863,9 @@ function filterItems(options) {
       return false;
     }
     if (!inWindow(item.window_date)) {
+      return false;
+    }
+    if (!passesOrgFilters(item)) {
       return false;
     }
     if (state.toggles.enac && !hasEnacUnit(item)) {
@@ -703,7 +908,129 @@ function sourceLabel(item) {
 }
 
 /* --------------------------------------------------------------- rendering */
+/** Distinct option values per dimension, from the units the records matched. */
+function orgOptions() {
+  var options = {};
+  for (var i = 0; i < ORG_DIMENSIONS.length; i += 1) {
+    var dimension = ORG_DIMENSIONS[i];
+    var seen = {};
+    var values = [];
+    var hasNone = false;
+    var hasUnmapped = false;
+    for (var j = 0; j < state.items.length; j += 1) {
+      var matches = asArray(state.items[j].orgunit_matches);
+      if (!matches.length) {
+        hasUnmapped = true;
+        continue;
+      }
+      for (var k = 0; k < matches.length; k += 1) {
+        var value = orgValueOf(matches[k], dimension);
+        if (value === ORG_NONE) {
+          hasNone = true;
+        } else if (!seen[value]) {
+          seen[value] = true;
+          values.push(value);
+        }
+      }
+    }
+    values.sort();
+    options[dimension.key] = {
+      values: values,
+      hasNone: hasNone,
+      hasUnmapped: hasUnmapped
+    };
+  }
+  return options;
+}
+
+function optionLabel(dimension, value) {
+  if (dimension.key === "unitStatus") {
+    return value === "active" ? "Active" : "Inactive";
+  }
+  return value;
+}
+
+function orgOptionsHtml(dimension, info) {
+  var html = '<option value="">All</option>';
+  if (info.hasUnmapped) {
+    html += '<option value="' + ORG_UNMAPPED + '">External / Unmapped</option>';
+  }
+  for (var i = 0; i < info.values.length; i += 1) {
+    html += '<option value="' + escapeHtml(info.values[i]) + '">' +
+      escapeHtml(optionLabel(dimension, info.values[i])) + "</option>";
+  }
+  if (info.hasNone) {
+    html += '<option value="' + ORG_NONE + '">' + escapeHtml(dimension.noneLabel) + "</option>";
+  }
+  return html;
+}
+
+/** Rebuild a select only when its option set changed, and never lose the value. */
+function renderOrgFilters() {
+  var options = orgOptions();
+  for (var i = 0; i < ORG_DIMENSIONS.length; i += 1) {
+    var dimension = ORG_DIMENSIONS[i];
+    var select = els[dimension.el];
+    if (!select) {
+      continue;
+    }
+    var info = options[dimension.key];
+    var signature = info.values.join("|") +
+      (info.hasNone ? "~" : "") + (info.hasUnmapped ? "#" : "");
+    if (orgOptionCache[dimension.key] !== signature) {
+      select.innerHTML = orgOptionsHtml(dimension, info);
+      orgOptionCache[dimension.key] = signature;
+    }
+    var available = state.org[dimension.key] || "";
+    if (available === ORG_UNMAPPED && !info.hasUnmapped) {
+      available = "";
+    } else if (available === ORG_NONE && !info.hasNone) {
+      available = "";
+    } else if (
+      available &&
+      available !== ORG_UNMAPPED &&
+      available !== ORG_NONE &&
+      info.values.indexOf(available) === -1
+    ) {
+      available = "";
+    }
+    state.org[dimension.key] = available;
+    if (select.value !== available) {
+      select.value = available;
+    }
+  }
+  if (els.orgHint) {
+    els.orgHint.textContent = orgHintText();
+  }
+  renderOrgActiveCount();
+}
+
+/** Active unit filters shown in the collapsed `<summary>` ("(2 active)"). */
+function renderOrgActiveCount() {
+  if (!els.orgActiveCount) {
+    return;
+  }
+  var active = 0;
+  for (var i = 0; i < ORG_DIMENSIONS.length; i += 1) {
+    if (state.org[ORG_DIMENSIONS[i].key]) {
+      active += 1;
+    }
+  }
+  els.orgActiveCount.textContent = active ? "(" + active + " active)" : "";
+  els.orgActiveCount.hidden = active === 0;
+}
+
+function orgHintText() {
+  var info = state.orgunits;
+  var head = info && info.units
+    ? "EPFL OrgUnit registry: " + info.units + " units, snapshot " +
+      formatTimestamp(info.generated_at) + "."
+    : "No OrgUnit registry snapshot loaded - run python run.py --orgunits to map records.";
+  return head + " Mapping uses explicit metadata only; unmapped records stay listed and selectable.";
+}
+
 function render() {
+  renderOrgFilters();
   var items = filterItems();
   renderMetrics(items);
   renderResultsBar(items);
@@ -717,8 +1044,8 @@ function renderMetrics(items) {
   for (var i = 0; i < items.length; i += 1) {
     var affiliations = asArray(items[i].affiliations);
     for (var j = 0; j < affiliations.length; j += 1) {
-      var key = String(affiliations[j]).toUpperCase();
-      if (!labs[key]) {
+      var key = affiliationKey(affiliations[j]);
+      if (key && !labs[key]) {
         labs[key] = true;
         labCount += 1;
       }
@@ -733,47 +1060,70 @@ function renderMetrics(items) {
 
   if (run.run_at) {
     els.metricsHint.textContent =
-      "Last run " + run.run_at.replace("T", " ").replace("+00:00", " UTC") +
+      "Last run " + formatTimestamp(run.run_at) +
       " \u00b7 " + (run.date_from || "?") + " \u2192 " + (run.date_to || "?") +
-      " \u00b7 " + (run.total_records || 0) + " records stored";
+      " \u00b7 " + (run.total_records || 0) + " records in the DB at that run";
   } else {
     els.metricsHint.textContent = "No harvest yet in this session.";
   }
+}
+
+/** One source chip: its colored dot, its name and its count. */
+function metaChip(tone, label, count) {
+  return '<span class="meta-chip"><span class="meta-dot is-' + tone +
+    '" aria-hidden="true"></span>' + escapeHtml(label) +
+    " <b>" + count + "</b></span>";
+}
+
+/** The sources of one scope; `Unknown` only appears when it is not zero. */
+function partitionChips(counts) {
+  var html = metaChip("zenodo", "Zenodo", counts.zenodo_only) +
+    metaChip("infoscience", "Infoscience", counts.infoscience_only) +
+    metaChip("merged", "Merged", counts.merged_both);
+  if (counts.other_or_unknown) {
+    html += metaChip("unknown", "Unknown", counts.other_or_unknown);
+  }
+  return html;
+}
+
+/** "452 Zenodo, 516 Infoscience incl. merged"; the tooltip spells the math out. */
+function totalsNote(counts) {
+  var stored = counts.zenodo_only + counts.infoscience_only + counts.merged_both +
+    (counts.other_or_unknown || 0);
+  var title = "Per-source totals count a merged row in both repositories: " +
+    counts.zenodo_only + " Zenodo-only + " + counts.infoscience_only +
+    " Infoscience-only + " + counts.merged_both + " merged = " + stored + " stored";
+  if (counts.other_or_unknown) {
+    title += " (+ " + counts.other_or_unknown + " unknown)";
+  }
+  return '<span class="meta-note" title="' + escapeHtml(title) + '">' +
+    counts.zenodo_total + " Zenodo, " + counts.infoscience_total +
+    " Infoscience incl. merged</span>";
 }
 
 function renderResultsBar(items) {
   els.resultCount.textContent = String(items.length);
   els.windowLabel.textContent = windowLabel();
 
-  var zenodoCount = 0;
-  var infoscienceCount = 0;
-  var mergedCount = 0;
-  for (var i = 0; i < items.length; i += 1) {
-    var keys = asArray(items[i].source_keys);
-    var hasZenodo = keys.indexOf("zenodo") !== -1;
-    var hasInfoscience = keys.indexOf("infoscience") !== -1;
-    if (hasZenodo && hasInfoscience) {
-      mergedCount += 1;
-    }
-    if (hasZenodo) {
-      zenodoCount += 1;
-    }
-    if (hasInfoscience) {
-      infoscienceCount += 1;
-    }
-  }
+  /* View scope: what the active filters keep (`#result-count` holds the total). */
+  var view = partitionOf(items);
+  els.viewMeta.innerHTML =
+    '<span class="meta-scope" title="Records the active filters and the date ' +
+    'window keep">View</span>' + partitionChips(view);
 
-  var stored = state.items.length;
-  var parts = [
-    "Zenodo " + zenodoCount,
-    "Infoscience " + infoscienceCount,
-    "merged " + mergedCount,
-    "stored " + stored
-  ];
+  /* Database scope: every row SQLite holds, whatever the filters, plus the
+     snapshot time as a muted pill. */
+  var db = state.partition || partitionOf(state.items);
+  var html = '<span class="meta-scope" title="Every row stored in SQLite, ' +
+    'whatever the filters keep">Database</span>' +
+    '<span class="meta-total">' + db.stored_total + " stored</span>" +
+    partitionChips(db) + totalsNote(db);
   if (state.generatedAt) {
-    parts.push("snapshot " + String(state.generatedAt).slice(0, 16).replace("T", " "));
+    html += '<span class="meta-divider" aria-hidden="true"></span>' +
+      '<span class="meta-pill" title="Dataset snapshot generated at (UTC)">' +
+      escapeHtml(formatTimestamp(state.generatedAt)) + "</span>";
   }
-  els.resultsMeta.textContent = parts.join(" \u00b7 ");
+  els.dbMeta.innerHTML = html;
 }
 
 function renderFilterPills() {
@@ -916,11 +1266,39 @@ function toggleCollapsible(button) {
 }
 
 /* ------------------------------------------------- lists, tags and badges */
-/** Meta row list: three entries, one single "+ N more" pill. A row that holds
-    one over-long value (a 400-character Zenodo affiliation) is prose instead,
-    so it shows "Show more" — never both controls at once. */
-function metaList(values, emptyText) {
+/** Comparison key of one published affiliation: accents folded, case, spacing
+    and a trailing ".,;" ignored, exactly like the backend's `normalize_key()`.
+    "…, Switzerland." and "…, SWITZERLAND" are one lab, so a list shows it once
+    while the stored text is never rewritten. */
+function affiliationKey(value) {
+  var text = String(value === null || value === undefined ? "" : value);
+  if (text.normalize) {
+    text = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  }
+  return text.replace(/\s+/g, " ").trim().replace(/[.,;]+$/, "").trim().toLowerCase();
+}
+
+/** The values whose `affiliationKey()` is new, in their published spelling. */
+function uniqueLabels(values) {
   var list = asArray(values);
+  var seen = {};
+  var kept = [];
+  for (var i = 0; i < list.length; i += 1) {
+    var key = affiliationKey(list[i]);
+    if (key && !seen[key]) {
+      seen[key] = true;
+      kept.push(list[i]);
+    }
+  }
+  return kept;
+}
+
+/** Meta row list: three entries, one single "+ N more" pill, and a value
+    published twice under the same `affiliationKey()` shown once. A row that
+    holds one over-long value (a 400-character Zenodo affiliation) is prose
+    instead, so it shows "Show more" — never both controls at once. */
+function metaList(values, emptyText) {
+  var list = uniqueLabels(values);
   if (!list.length) {
     return mutedValue(emptyText);
   }
@@ -934,34 +1312,53 @@ function metaList(values, emptyText) {
   "</span>";
 }
 
-/** Header row: affiliations then ENAC units, budgeted by row width. A full row —
-    an institution name plus its acronyms — never collapses, and each badge shows
-    its whole text (wrapping naturally) with the same text in the tooltip and in
-    the click-to-filter payload. */
-function renderHeaderBadges(item) {
-  var badges = [];
-  var affiliations = asArray(item.affiliations);
-  var orgs = asArray(item.parent_orgs);
+/** CRIS unit badges of one card: for every matched unit its acronym and the
+    parents above it, deepest first (the registry `path` without the EPFL
+    root), each acronym once. A record the registry could not map to a unit
+    shows no badge at all - its published affiliations stay verbatim in the
+    `Labs` row below, and the `External / Unmapped` sidebar option is the only
+    place that difference is surfaced. */
+function unitBadgeLabels(item) {
+  var matches = asArray(item && item.orgunit_matches);
+  var labels = [];
+  var seen = {};
   var i;
-  for (i = 0; i < affiliations.length; i += 1) {
-    badges.push({ text: affiliations[i], className: "badge-lab" });
+  var j;
+  function add(value) {
+    var label = String(value == null ? "" : value).trim();
+    var key = label.toUpperCase();
+    /* The hierarchy root names every EPFL record, so it is never a badge. */
+    if (label && key !== ORG_ROOT_ACRONYM && !seen[key]) {
+      seen[key] = true;
+      labels.push(label);
+    }
   }
-  for (i = 0; i < orgs.length; i += 1) {
-    badges.push({ text: orgs[i], className: "badge-org" });
+  for (i = 0; i < matches.length; i += 1) {
+    var match = matches[i] || {};
+    var chain = asArray(match.path);
+    if (!chain.length) {
+      /* A bare match entry (no path) still names its unit and its parents. */
+      chain = [match.faculty, match.institute, match.acronym];
+    }
+    for (j = chain.length - 1; j >= 0; j -= 1) {
+      add(chain[j]);
+    }
   }
-  if (!badges.length) {
+  return labels;
+}
+
+function renderUnitBadges(item) {
+  var labels = unitBadgeLabels(item);
+  if (!labels.length) {
     return "";
   }
-  return renderCollapsibleItems(badges, {
-    maxItems: 8,
-    charLimit: 115,
+  return renderCollapsibleItems(labels, {
+    maxItems: 4,
+    charLimit: 60,
     itemOverhead: 4,
     separator: "",
-    textOf: function (badge) {
-      return String(badge.text);
-    },
-    renderItem: function (badge) {
-      return filterableBadge(badge.text, badge.className);
+    renderItem: function (label) {
+      return filterableBadge(label, "badge-unit");
     }
   });
 }
@@ -1053,7 +1450,7 @@ function renderDates(item) {
   if (!bits.length) {
     return mutedValue("Date not published");
   }
-  return '<span class="meta-value">' + escapeHtml(bits.join(" \u00b7 ")) + "</span>";
+  return '<span class="meta-value date-value">' + escapeHtml(bits.join(" \u00b7 ")) + "</span>";
 }
 
 
@@ -1101,7 +1498,7 @@ function renderCard(item) {
     '<div class="card-badges">' +
       '<span class="badge badge-type">' + escapeHtml(type) + "</span>" +
       '<span class="badge badge-source">' + escapeHtml(sourceLabel(item)) + "</span>" +
-      renderHeaderBadges(item) +
+      renderUnitBadges(item) +
       syncBadge +
     "</div>" +
     '<h3 class="card-title">' +
@@ -1113,8 +1510,8 @@ function renderCard(item) {
     '<div class="card-meta">' +
       metaRow("Authors", renderAuthors(item)) +
       metaRow("PI / Lab head", metaList(item.unit_managers, "Not published")) +
-      metaRow("EPFL labs", metaList(item.affiliations, "Not mapped to an EPFL unit")) +
-      metaRow("ENAC units", metaList(item.parent_orgs, "Not reported")) +
+      metaRow("Labs", metaList(item.affiliations, "Not mapped to an EPFL unit")) +
+      metaRow("Parent units", metaList(item.parent_orgs, "Not reported")) +
       metaRow("Funding", renderFunding(item)) +
     "</div>" +
     abstract +
@@ -1168,7 +1565,7 @@ function renderCards(items) {
     if (!state.items.length) {
       els.emptyTitle.textContent = "No harvested records yet";
       els.emptyCopy.textContent =
-        "Pick a window on the left and run the scraper to pull live ENAC research " +
+        "Pick a window on the left and run the scraper to pull live research " +
         "outputs from Infoscience and the Zenodo EPFL community.";
     } else {
       els.emptyTitle.textContent = "No records match the current filters";

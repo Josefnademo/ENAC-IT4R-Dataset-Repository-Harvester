@@ -7,6 +7,8 @@
     test     run the full regression suite
     check    compile Python, syntax-check both JS files, then run the tests
     harvest  run a seven-day dataset harvest
+    audit    read-only: stored-row partition and Zenodo/Infoscience overlap audit
+    orgunits refresh the local Infoscience OrgUnit registry snapshot
     build    package the zero-install desktop app into dist/ENAC-IT4R-Harvester-<os>.zip
     clean    remove __pycache__ directories and stray .pyc files
 """
@@ -69,6 +71,16 @@ def task_harvest() -> None:
     _run(
         sys.executable, "run.py", "--harvest", "--days", "7", "--type", "dataset"
     )
+
+
+def task_audit() -> None:
+    """Print the stored-row partition and the Zenodo/Infoscience overlap audit."""
+    _run(sys.executable, "run.py", "--audit")
+
+
+def task_orgunits() -> None:
+    """Refresh the local OrgUnit registry snapshot and print its diff."""
+    _run(sys.executable, "run.py", "--orgunits")
 
 
 def task_clean() -> None:
@@ -177,6 +189,8 @@ TASKS = {
     "test": task_test,
     "check": task_check,
     "harvest": task_harvest,
+    "audit": task_audit,
+    "orgunits": task_orgunits,
     "build": task_build,
     "clean": task_clean,
 }

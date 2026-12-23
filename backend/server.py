@@ -21,6 +21,7 @@ from typing import Any, Dict, List
 from urllib.parse import parse_qs, urlparse
 
 from . import config
+from .audit import source_partition
 from .config import (
     ALL_RESOURCE_CLASSES,
     APP_NAME,
@@ -37,6 +38,7 @@ from .harvester import (
 )
 from .logger import get_logger, log_snapshot
 from .models import parse_iso_date, utc_now_iso
+from .orgunits import get_registry
 from .preview import (
     PreviewError,
     build_preview,
@@ -235,11 +237,17 @@ class HarvesterRequestHandler(SimpleHTTPRequestHandler):
 
     def _api_data(self) -> None:
         storage = get_storage()
+        registry = get_registry()
         items = storage.load_records()
+        if registry is not None:
+            # Derived annotation only: the stored rows keep their raw metadata.
+            items = registry.annotate(items)
         self._send_json(
             {
                 "generated_at": utc_now_iso(),
                 "count": len(items),
+                "partition": source_partition(items),
+                "orgunits": registry.summary() if registry is not None else None,
                 "items": items,
                 "runs": storage.load_runs(10),
                 "last_run": storage.last_run(),

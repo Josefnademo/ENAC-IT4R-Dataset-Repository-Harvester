@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from typing import Any, Dict, Iterable, List, Tuple
 
+from .audit import source_partition
 from .config import (
     ALL_RESOURCE_CLASSES,
     DEFAULT_RESOURCE_FILTER,
@@ -22,6 +23,7 @@ from .config import (
     SOURCE_LABELS,
 )
 from .models import HarvestRecord, parse_iso_date, unique, utc_now_iso
+from .orgunits import get_registry
 from .scrapers import (
     STATUS_ERROR,
     FetchResult,
@@ -284,7 +286,16 @@ def execute_harvest(
         storage = get_storage()
         counts = storage.upsert_records(records)
         duration = round(time.perf_counter() - started, 2)
-        total_records = storage.count()
+        items = storage.load_records()
+        # The registry is only read (``data/orgunits.json`` or the bundled seed
+        # snapshot), never written: the annotation is a derived view, exactly as
+        # ``/api/data`` and the JSON mirror produce it, so the dashboard needs no
+        # reload to keep its OrgUnit state and filters after a live harvest.
+        registry = get_registry()
+        if registry is not None:
+            items = registry.annotate(items)
+        total_records = len(items)
+        partition = source_partition(items)
 
         run = {
             "run_at": utc_now_iso(),
@@ -346,8 +357,10 @@ def execute_harvest(
                 "merged": merged_count,
                 "stored": total_records,
             },
+            "partition": partition,
+            "orgunits": registry.summary() if registry is not None else None,
             "mirror": mirror,
-            "items": storage.load_records(),
+            "items": items,
         }
     finally:
         _run_lock.release()
