@@ -1,8 +1,8 @@
 """Reconciliation tests for the dashboard's record counters and the overlap audit.
 
 The dashboard renders two scopes side by side: the partition of the whole SQLite
-store (``DB:``) and the counts of the filtered view (``View:``). These tests pin
-the contract that keeps both auditable:
+store (``Database``) and the counts of the filtered view (``View``), each as
+labelled source chips. These tests pin the contract that keeps both auditable:
 
 * the partition is closed - the four buckets sum to ``stored_total`` and each
   per-source total counts the merged rows once - and it reads nothing but
@@ -11,7 +11,8 @@ the contract that keeps both auditable:
   Zenodo concept/version DOI pairs and bare title+year collisions as unverified
   candidates, and merges nothing;
 * the JSON mirror carries the same partition the UI receives, and the offline
-  ``node`` harness renders the two scopes on two clearly labelled lines.
+  ``node`` harness renders both scopes as named chips (Zenodo, Infoscience,
+  Merged) with the inclusive totals and the snapshot time in a muted pill.
 """
 
 from __future__ import annotations
@@ -358,6 +359,32 @@ class AuditCliTests(unittest.TestCase):
         self.assertIn("  Other / unknown  : 0", output)
         self.assertIn("Overlap by exact_doi", output)
         self.assertIn("Unverified candidates : 0", output)
+
+
+class ResultsBarMarkupTests(unittest.TestCase):
+    """The static counter strip: named sources, no single-letter shorthand."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.page = (config.BASE_DIR / "frontend" / "index.html").read_text(
+            encoding="utf-8"
+        )
+
+    def test_both_scopes_name_their_sources(self) -> None:
+        self.assertIn('class="results-meta-group"', self.page)
+        for scope in ("View", "Database"):
+            self.assertIn(f'<span class="meta-scope">{scope}</span>', self.page)
+        for label in ("Zenodo", "Infoscience", "Merged"):
+            self.assertIn(f">{label} <b>0</b></span>", self.page)
+        self.assertIn(
+            '<span class="meta-note">0 Zenodo, 0 Infoscience incl. merged</span>',
+            self.page,
+        )
+
+    def test_the_cryptic_abbreviations_are_gone(self) -> None:
+        self.assertNotIn("0 Z &middot;", self.page)
+        self.assertNotIn("totals Z", self.page)
+        self.assertNotIn("Z = Zenodo-only", self.page)
 
 
 class CounterHarnessTests(unittest.TestCase):

@@ -66,8 +66,9 @@ Infoscience-only + merged + other/unknown`, plus the inclusive `Zenodo total` /
 `Infoscience total` — and the overlap audit: an identical DOI is the only proof that one
 record lives in both repositories, while a Zenodo concept/version DOI pair or a bare
 title+year collision is reported as an unverified candidate and never merged. The dashboard
-shows the same partition on two labelled lines: `View:` (the current filter) and `DB:` (the
-whole SQLite store); see `docs/TECHNICAL_ARCHITECTURE.md` §5.3.
+shows the same partition as two labelled lines — `View` (the current filter) and `Database`
+(the whole SQLite store, with the inclusive per-source totals and the snapshot time); see
+`docs/TECHNICAL_ARCHITECTURE.md` §5.3.
 
 `--orgunits` rebuilds the local EPFL organisational registry from the Infoscience OrgUnit discover
 endpoint into `data/orgunits.json` and prints the diff against the stored snapshot;

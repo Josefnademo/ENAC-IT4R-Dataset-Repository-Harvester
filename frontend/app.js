@@ -1068,15 +1068,37 @@ function renderMetrics(items) {
   }
 }
 
-/** "255 Z · 317 I · 197 merged"; the unknown bucket only appears when non-zero. */
-function partitionBreakdown(counts) {
-  var text = counts.zenodo_only + " Z \u00b7 " +
-    counts.infoscience_only + " I \u00b7 " +
-    counts.merged_both + " merged";
+/** One source chip: its colored dot, its name and its count. */
+function metaChip(tone, label, count) {
+  return '<span class="meta-chip"><span class="meta-dot is-' + tone +
+    '" aria-hidden="true"></span>' + escapeHtml(label) +
+    " <b>" + count + "</b></span>";
+}
+
+/** The sources of one scope; `Unknown` only appears when it is not zero. */
+function partitionChips(counts) {
+  var html = metaChip("zenodo", "Zenodo", counts.zenodo_only) +
+    metaChip("infoscience", "Infoscience", counts.infoscience_only) +
+    metaChip("merged", "Merged", counts.merged_both);
   if (counts.other_or_unknown) {
-    text += " \u00b7 " + counts.other_or_unknown + " unknown";
+    html += metaChip("unknown", "Unknown", counts.other_or_unknown);
   }
-  return text;
+  return html;
+}
+
+/** "452 Zenodo, 516 Infoscience incl. merged"; the tooltip spells the math out. */
+function totalsNote(counts) {
+  var stored = counts.zenodo_only + counts.infoscience_only + counts.merged_both +
+    (counts.other_or_unknown || 0);
+  var title = "Per-source totals count a merged row in both repositories: " +
+    counts.zenodo_only + " Zenodo-only + " + counts.infoscience_only +
+    " Infoscience-only + " + counts.merged_both + " merged = " + stored + " stored";
+  if (counts.other_or_unknown) {
+    title += " (+ " + counts.other_or_unknown + " unknown)";
+  }
+  return '<span class="meta-note" title="' + escapeHtml(title) + '">' +
+    counts.zenodo_total + " Zenodo, " + counts.infoscience_total +
+    " Infoscience incl. merged</span>";
 }
 
 function renderResultsBar(items) {
@@ -1085,18 +1107,23 @@ function renderResultsBar(items) {
 
   /* View scope: what the active filters keep (`#result-count` holds the total). */
   var view = partitionOf(items);
-  els.viewMeta.textContent = "View: " + partitionBreakdown(view);
+  els.viewMeta.innerHTML =
+    '<span class="meta-scope" title="Records the active filters and the date ' +
+    'window keep">View</span>' + partitionChips(view);
 
-  /* DB scope: every row SQLite holds, whatever the filters. */
+  /* Database scope: every row SQLite holds, whatever the filters, plus the
+     snapshot time as a muted pill. */
   var db = state.partition || partitionOf(state.items);
-  var parts = [
-    "DB: " + db.stored_total + " (" + partitionBreakdown(db) + ")",
-    "totals Z " + db.zenodo_total + " / I " + db.infoscience_total
-  ];
+  var html = '<span class="meta-scope" title="Every row stored in SQLite, ' +
+    'whatever the filters keep">Database</span>' +
+    '<span class="meta-total">' + db.stored_total + " stored</span>" +
+    partitionChips(db) + totalsNote(db);
   if (state.generatedAt) {
-    parts.push(formatTimestamp(state.generatedAt));
+    html += '<span class="meta-divider" aria-hidden="true"></span>' +
+      '<span class="meta-pill" title="Dataset snapshot generated at (UTC)">' +
+      escapeHtml(formatTimestamp(state.generatedAt)) + "</span>";
   }
-  els.dbMeta.textContent = parts.join(" \u00b7 ");
+  els.dbMeta.innerHTML = html;
 }
 
 function renderFilterPills() {

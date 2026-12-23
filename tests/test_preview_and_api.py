@@ -991,7 +991,7 @@ class ApiServerTests(unittest.TestCase):
         self.assertTrue(info["version"])
 
     def test_data_carries_the_source_partition_of_the_whole_store(self) -> None:
-        """The UI's ``DB:`` line comes from here, so it must match SQLite."""
+        """The UI's ``Database`` line comes from here, so it must match SQLite."""
         self.storage.upsert_records(
             [
                 HarvestRecord(

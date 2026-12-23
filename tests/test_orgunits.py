@@ -35,6 +35,7 @@ from backend.orgunits import (
     MATCH_LINKED,
     MATCH_SEGMENT,
     MATCH_UNMAPPED,
+    SNAPSHOT_SCHEMA_VERSION,
     SNAPSHOT_UNIT_FIELDS,
     STATUS_EPFL_ONLY,
     STATUS_MAPPED,
@@ -652,6 +653,15 @@ class MatchingTests(unittest.TestCase):
             [e["acronym"] for e in mapped["orgunit_matches"]], ["MACE", "EPFL"]
         )
 
+    def test_the_root_never_outranks_a_unit_without_a_level(self) -> None:
+        """``org_level`` is optional in the CRIS: the root must not win."""
+        self.assertIsNone(_unit(_snapshot(), LEGACY)["org_level"])
+        match = self._match(["zenodo"], affiliations=["EPFL · Legacy Laboratory"])
+        self.assertEqual(match["match_status"], STATUS_MAPPED)
+        self.assertEqual(match["match_method"], MATCH_SEGMENT)
+        self.assertEqual(match["orgunit_uuid"], LEGACY)
+        self.assertEqual([e["acronym"] for e in match["orgunit_matches"]], ["LEGACY"])
+
     def test_nothing_else_maps_the_record(self) -> None:
         """External, empty, misspelled or swapped data stays unresolved."""
         cases = [
@@ -1196,6 +1206,59 @@ class SnapshotPrecedenceTests(unittest.TestCase):
         self.assertTrue(all(registry is results[0] for registry in results))
         self.assertEqual(len(builds), 1, "the snapshot is parsed once")
         self.assertIsInstance(orgunits._REGISTRY_CACHE, tuple)
+
+
+class CommittedSeedTests(unittest.TestCase):
+    """The committed seed: valid, slim, complete, and unchanged by a rewrite."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.seed = Path(config.ORGUNIT_SEED_PATH)
+
+    def test_the_committed_seed_is_valid_and_ships_inside_assets(self) -> None:
+        """The copy the build bundles parses on its own, with no local override."""
+        assets = (config.BASE_DIR / "assets").resolve()
+        self.assertIn(assets, self.seed.resolve().parents, "the seed ships in assets/")
+        spec = (config.BASE_DIR / "ENAC-IT4R-Harvester.spec").read_text(
+            encoding="utf-8"
+        )
+        # The spec bundles the whole directory that carries the seed.
+        self.assertIn('(str(ROOT / "assets"), "assets")', spec)
+        payload = load_snapshot(self.seed)
+        self.assertIsNotNone(payload, "the committed seed must parse as a snapshot")
+        self.assertEqual(payload["schema_version"], SNAPSHOT_SCHEMA_VERSION)
+        self.assertEqual(payload["total_units"], len(payload["units"]))
+        self.assertGreater(payload["total_units"], 0)
+        self.assertRegex(payload["generated_at"], r"^\d{4}-\d{2}-\d{2}T")
+        # A fresh clone reads exactly this file while no local override exists.
+        with mock.patch.object(
+            config, "ORGUNIT_SNAPSHOT_PATH", self.seed.parent / "absent.json"
+        ):
+            self.assertEqual(load_snapshot(), payload)
+
+    def test_the_committed_seed_is_slim_complete_and_diff_clean(self) -> None:
+        """Query columns only, a closed hierarchy, and no diff when rewritten."""
+        payload = load_snapshot(self.seed)
+        self.assertIsNotNone(payload, "the committed seed must parse as a snapshot")
+        units = payload["units"]
+        fields = set(SNAPSHOT_UNIT_FIELDS)
+        for unit in units:
+            self.assertEqual(set(unit), fields, unit.get("acronym") or unit["uuid"])
+        uuids = {unit["uuid"] for unit in units}
+        self.assertEqual(len(uuids), len(units), "one row per unit")
+        self.assertEqual(payload["counts"], summarize_units(units))
+        for unit in units:
+            if unit["parent_uuid"] is not None:
+                self.assertIn(unit["parent_uuid"], uuids, unit["acronym"])
+            self.assertEqual(unit["depth"], len(unit["path"]) - 1)
+        report = diff_snapshots(payload, payload)
+        self.assertEqual(sum(report["counts"].values()), 0)
+        # Writing the payload back reproduces the committed bytes: the file is
+        # exactly the minified document ``write_snapshot()`` emits.
+        self.assertNotIn(b"\n", self.seed.read_bytes())
+        with tempfile.TemporaryDirectory() as folder:
+            rebuilt = write_snapshot(payload, Path(folder) / "orgunits.json")
+            self.assertEqual(rebuilt.read_bytes(), self.seed.read_bytes())
 
 
 class OrgFilterMarkupTests(unittest.TestCase):

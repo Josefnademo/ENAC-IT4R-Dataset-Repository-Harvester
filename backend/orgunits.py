@@ -804,9 +804,10 @@ class OrgUnitRegistry:
         """One published string: the whole string, then its segments, then plain EPFL.
 
         The segments are the ``(…)`` tokens and the parts split on ``,``, ``;``,
-        ``/`` and ``·``; each goes through :meth:`_lookup` and the deepest unit
-        named wins. A bare ``\\bepfl\\b`` mention that names no unit answers
-        with the root, which is ``epfl_only`` - never a laboratory. A match
+        ``/`` and ``·``; each goes through :meth:`_lookup` and the deepest real
+        unit wins - the level-1 root is not a unit and never outranks one. A
+        bare ``\\bepfl\\b`` mention that names no unit answers with the root,
+        which is ``epfl_only`` - never a laboratory. A match
         found in a segment is reported as :data:`MATCH_SEGMENT`, whatever it
         took to read that segment.
         """
@@ -816,7 +817,12 @@ class OrgUnitRegistry:
         best: Optional[Dict[str, Any]] = None
         for segment in _segments(text):
             unit, _proof = self._lookup(segment)
-            if unit is not None and (best is None or _level(unit) > _level(best)):
+            # The root is never a unit: it must not outrank a real one whose
+            # own ``org_level`` the CRIS left empty. A bare mention is read
+            # below, so ``epfl_only`` is unaffected.
+            if unit is None or _is_root(unit):
+                continue
+            if best is None or _level(unit) > _level(best):
                 best = unit
         if best is not None:
             return best, MATCH_SEGMENT
