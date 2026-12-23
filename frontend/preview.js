@@ -46,6 +46,76 @@ var PREVIEW_STRUCTURE_STYLES = [
   { value: "sphere", label: "Spacefill" },
   { value: "line", label: "Line" }
 ];
+/* 3Dmol is fetched from a CDN: an offline machine must degrade to the 2D
+   Canvas viewer instead of leaving "Building the 3D model..." on screen. */
+var PREVIEW_3DMOL_TIMEOUT_MS = 10000;
+/* 2D Canvas software fallback: atoms, bonds and coordinates only, no WebGL
+   shading, surfaces or ribbons. The caps keep a huge PDB responsive. */
+var PREVIEW_CANVAS_MAX_ATOMS = 2500;
+var PREVIEW_CANVAS_MAX_BONDS = 7500;
+var PREVIEW_CANVAS_LABEL_MAX_ATOMS = 1000;
+var PREVIEW_BOND_TOLERANCE = 0.45;
+var PREVIEW_BOND_MIN_DISTANCE = 0.4;
+var PREVIEW_CANVAS_MIN_ZOOM = 0.35;
+var PREVIEW_CANVAS_MAX_ZOOM = 8;
+var PREVIEW_CANVAS_CAMERA = 5;
+var PREVIEW_CANVAS_BACKGROUND = "#0f172a";
+var PREVIEW_CANVAS_NOTE = "2D Canvas software fallback: atoms, bonds and " +
+  "coordinates only. Drag to rotate, wheel to zoom, shift/right-drag to pan.";
+/* The caps are tooltips, never prose on the canvas: the 2D Canvas pill and the
+   Labels label explain their limits, and a Capped pill reports the real counts. */
+var PREVIEW_CANVAS_NOTE_TITLE = "2D Canvas software fallback (up to " +
+  PREVIEW_CANVAS_MAX_ATOMS + " atoms, " + PREVIEW_CANVAS_MAX_BONDS +
+  " inferred bonds, labels up to " + PREVIEW_CANVAS_LABEL_MAX_ATOMS +
+  " atoms). Drag to rotate, wheel to zoom, shift/right-drag to pan.";
+var PREVIEW_CANVAS_LABEL_ON_TITLE = "Toggle element symbols (up to " +
+  PREVIEW_CANVAS_LABEL_MAX_ATOMS + " atoms; zoom in on dense structures)";
+var PREVIEW_CANVAS_LABEL_OFF_TITLE = "Element labels are hidden above " +
+  PREVIEW_CANVAS_LABEL_MAX_ATOMS + " atoms to keep the canvas readable " +
+  "(zoom in or use hover inspection)";
+var PREVIEW_CANVAS_FALLBACK_WEBGL =
+  "Switched to 2D Canvas fallback (WebGL unavailable or lost)";
+var PREVIEW_CANVAS_FALLBACK_LIBRARY =
+  "Switched to 2D Canvas fallback (3Dmol.js unavailable)";
+/* 3Dmol parsed the file and failed: this file only, the renderer choice stays. */
+var PREVIEW_CANVAS_FALLBACK_RENDER =
+  "Switched to 2D Canvas fallback (3Dmol.js could not render this file)";
+var PREVIEW_CANVAS_RENDER_NOTE = "3Dmol.js could not render this file in 3D " +
+  "(2D Canvas fallback for this file only)";
+var PREVIEW_WEBGL_RETRY_NOTE = "3D WebGL is unavailable here: no usable WebGL " +
+  "context (hardware acceleration, GPU or driver). Click to retry once.";
+/* Standard covalent radii (Angstrom) for bond inference; the van der Waals
+   radii drive the drawn sphere size and the CPK colours are 3Dmol's Jmol set. */
+var PREVIEW_COVALENT_RADII = {
+  H: 0.31, He: 0.28, Li: 1.28, Be: 0.96, B: 0.84, C: 0.76, N: 0.71, O: 0.66,
+  F: 0.57, Ne: 0.58, Na: 1.66, Mg: 1.41, Al: 1.21, Si: 1.11, P: 1.07, S: 1.05,
+  Cl: 1.02, Ar: 1.06, K: 2.03, Ca: 1.76, Sc: 1.70, Ti: 1.60, V: 1.53, Cr: 1.39,
+  Mn: 1.39, Fe: 1.32, Co: 1.26, Ni: 1.24, Cu: 1.32, Zn: 1.22, Ga: 1.22, Ge: 1.20,
+  As: 1.19, Se: 1.20, Br: 1.20, Kr: 1.16, Rb: 2.20, Sr: 1.95, Y: 1.90, Zr: 1.75,
+  Nb: 1.64, Mo: 1.54, Ru: 1.46, Rh: 1.42, Pd: 1.39, Ag: 1.45, Cd: 1.44, In: 1.42,
+  Sn: 1.39, Sb: 1.39, Te: 1.38, I: 1.39, Xe: 1.40, Cs: 2.44, Ba: 2.15, La: 2.07,
+  Hf: 1.75, Ta: 1.70, W: 1.62, Re: 1.51, Os: 1.44, Ir: 1.41, Pt: 1.36, Au: 1.36,
+  Hg: 1.32, Tl: 1.45, Pb: 1.46, Bi: 1.48, Th: 2.06, U: 1.96
+};
+var PREVIEW_COVALENT_RADIUS_DEFAULT = 1.40;
+var PREVIEW_ATOM_RADII = {
+  H: 1.20, He: 1.40, Li: 1.82, Be: 1.53, B: 1.92, C: 1.70, N: 1.55, O: 1.52,
+  F: 1.47, Ne: 1.54, Na: 2.27, Mg: 1.73, Al: 1.84, Si: 2.10, P: 1.80, S: 1.80,
+  Cl: 1.75, Ar: 1.88, K: 2.75, Ca: 2.31, Ti: 2.00, Cr: 2.00, Mn: 2.00, Fe: 2.00,
+  Co: 2.00, Ni: 1.63, Cu: 1.40, Zn: 1.39, Se: 1.90, Br: 1.85, I: 1.98, Pt: 1.75,
+  Au: 1.66, Pb: 2.02, U: 1.86
+};
+var PREVIEW_ATOM_RADIUS_DEFAULT = 1.70;
+var PREVIEW_ATOM_COLORS = {
+  H: "#ffffff", He: "#d9ffff", Li: "#cc80ff", B: "#ffb5b5", C: "#909090",
+  N: "#3050f8", O: "#ff0d0d", F: "#90e050", Na: "#ab5cf2", Mg: "#8aff00",
+  Al: "#bfa6a6", Si: "#f0c8a0", P: "#ff8000", S: "#ffff30", Cl: "#1ff01f",
+  K: "#8f40d4", Ca: "#3dff00", Ti: "#bfc2c7", Cr: "#8a99c7", Mn: "#9c7ac7",
+  Fe: "#e06633", Co: "#f090a0", Ni: "#50d050", Cu: "#c88033", Zn: "#7d80b0",
+  Se: "#ffa100", Br: "#a62929", I: "#940094", Ag: "#c0c0c0", Pt: "#d0d0e0",
+  Au: "#ffd123", Pb: "#575961", U: "#008fff"
+};
+var PREVIEW_ATOM_COLOR_DEFAULT = "#ff1493";
 
 var previewState = {
   item: null,
@@ -60,13 +130,19 @@ var previewState = {
   logY: false,
   token: 0,
   map: null,
-  structureStyle: null
+  structureStyle: null,
+  /* "" = automatic (3D WebGL when WebGL works), "3d"/"2d" = the user's choice.
+     Session-only: the app keeps no settings store. */
+  structureMode: ""
 };
 var previewEls = {};
 var previewCache = new Map();
 var leafletPromise = null;
 var structureLibraryPromise = null;
 var structureViewer = null;
+var structureCanvasView = null;
+var structureLossWatcher = null;
+var structureWebglSupport = null;
 
 /* --------------------------------------------------------------- bootstrap */
 function initPreview() {
@@ -128,6 +204,21 @@ function initPreview() {
         ? "structure-raw"
         : "";
       renderPreviewPayload(previewState.payload, previewState.entry);
+      return;
+    }
+    var structureMode = event.target.closest("[data-structure-mode]");
+    if (structureMode) {
+      var mode = structureMode.getAttribute("data-structure-mode") === "2d"
+        ? "2d"
+        : "3d";
+      if (mode !== previewState.structureMode) {
+        previewState.structureMode = mode;
+        if (mode === "3d") {
+          /* an explicit click is the one retry the WebGL probe allows */
+          previewStructureWebglSupport(true);
+        }
+        renderPreviewPayload(previewState.payload, previewState.entry);
+      }
       return;
     }
     var geojsonView = event.target.closest("[data-geojson-view]");
@@ -2063,9 +2154,15 @@ function previewElementFromAtomName(name) {
   return letters.charAt(0).toUpperCase() + (twoLetter ? second.toLowerCase() : "");
 }
 
-/** Atom lines of an XYZ file as 3Dmol reads them: one element symbol and three
-    numbers, trailing site indices and suffixes dropped. */
-function previewXyzAtoms(lines) {
+/** One atom record shared by the 2D Canvas renderer and the inspection tip:
+    element symbol, Cartesian coordinates and its 0-based index. */
+function previewAtomRecord(symbol, x, y, z, index) {
+  return { symbol: symbol, x: x, y: y, z: z, index: index };
+}
+
+/** Atom records of an XYZ file: one element symbol and three finite numbers,
+    trailing site indices and suffixes dropped. Malformed lines are skipped. */
+function previewXyzCoordinates(lines) {
   var atoms = [];
   for (var i = 2; i < lines.length; i += 1) {
     var tokens = lines[i].trim().split(/\s+/);
@@ -2079,9 +2176,50 @@ function previewXyzAtoms(lines) {
     if (!element || !isFinite(x) || !isFinite(y) || !isFinite(z)) {
       continue;
     }
-    atoms.push(element + " " + x + " " + y + " " + z);
+    atoms.push(previewAtomRecord(element, x, y, z, atoms.length));
   }
   return atoms;
+}
+
+/** Atom lines of an XYZ file as 3Dmol reads them: one element symbol and three
+    numbers, trailing site indices and suffixes dropped. */
+function previewXyzAtoms(lines) {
+  var atoms = previewXyzCoordinates(lines);
+  var lines3d = [];
+  for (var i = 0; i < atoms.length; i += 1) {
+    lines3d.push(atoms[i].symbol + " " + atoms[i].x + " " + atoms[i].y + " " +
+      atoms[i].z);
+  }
+  return lines3d;
+}
+
+/** Atom records of a PDB file: ATOM/HETATM rows carry fixed columns (x y z at
+    30-54, element at 76-78) and fall back to the atom name. A row shorter than
+    the coordinate columns, or one holding text there, is skipped. */
+function previewPdbCoordinates(lines) {
+  var atoms = [];
+  for (var i = 0; i < lines.length; i += 1) {
+    var line = lines[i];
+    if (!/^(ATOM|HETATM)\s/.test(line)) {
+      continue;
+    }
+    var x = previewCoordinateNumber(line.slice(30, 38));
+    var y = previewCoordinateNumber(line.slice(38, 46));
+    var z = previewCoordinateNumber(line.slice(46, 54));
+    var symbol = previewElementSymbol(line.slice(76, 78)) ||
+      previewElementFromAtomName(line.slice(12, 16));
+    if (!symbol || !isFinite(x) || !isFinite(y) || !isFinite(z)) {
+      continue;
+    }
+    atoms.push(previewAtomRecord(symbol, x, y, z, atoms.length));
+  }
+  return atoms;
+}
+
+/** A PDB coordinate column: blank pads must not become the number 0. */
+function previewCoordinateNumber(text) {
+  var value = String(text === null || text === undefined ? "" : text).trim();
+  return value ? Number(value) : NaN;
 }
 
 function previewPdbSymbols(lines) {
@@ -2100,7 +2238,8 @@ function previewPdbSymbols(lines) {
   return symbols;
 }
 
-/** Element and label columns of the CIF ``_atom_site`` loop, or ``null``. */
+/** Element, label and Cartesian/fractional coordinate columns of the CIF
+    ``_atom_site`` loop, or ``null``. */
 function previewCifLoop(lines) {
   for (var i = 0; i < lines.length; i += 1) {
     if (lines[i].trim().toLowerCase() !== "loop_") {
@@ -2115,10 +2254,142 @@ function previewCifLoop(lines) {
     var symbol = fields.indexOf("_atom_site_type_symbol");
     var label = fields.indexOf("_atom_site_label");
     if (fields.length && (symbol !== -1 || label !== -1)) {
-      return { start: row, width: fields.length, symbol: symbol, label: label };
+      return {
+        start: row,
+        width: fields.length,
+        symbol: symbol,
+        label: label,
+        cartn: [
+          fields.indexOf("_atom_site_cartn_x"),
+          fields.indexOf("_atom_site_cartn_y"),
+          fields.indexOf("_atom_site_cartn_z")
+        ],
+        fract: [
+          fields.indexOf("_atom_site_fract_x"),
+          fields.indexOf("_atom_site_fract_y"),
+          fields.indexOf("_atom_site_fract_z")
+        ]
+      };
     }
   }
   return null;
+}
+
+/** An mmCIF numeric value: ``.`` / ``?`` are missing and ``10.234(5)`` carries a
+    standard uncertainty that must be stripped before parsing. */
+function previewCifNumber(text) {
+  var value = String(text === null || text === undefined ? "" : text)
+    .trim()
+    .replace(/^['"]|['"]$/g, "");
+  if (!value || value === "." || value === "?") {
+    return NaN;
+  }
+  return Number(value.replace(/\(.*$/, ""));
+}
+
+/** Unit-cell lengths and angles of the CIF head, or ``null`` when the file does
+    not declare a full cell (fractional coordinates are then unusable). */
+function previewCifCell(lines) {
+  var wanted = {
+    _cell_length_a: "a", _cell_length_b: "b", _cell_length_c: "c",
+    _cell_angle_alpha: "alpha", _cell_angle_beta: "beta",
+    _cell_angle_gamma: "gamma"
+  };
+  var cell = { a: NaN, b: NaN, c: NaN, alpha: NaN, beta: NaN, gamma: NaN };
+  for (var i = 0; i < lines.length; i += 1) {
+    var tokens = lines[i].trim().split(/\s+/);
+    var key = (tokens[0] || "").toLowerCase();
+    if (!wanted[key]) {
+      continue;
+    }
+    var value = previewCifNumber(tokens[1]);
+    if (isFinite(value)) {
+      cell[wanted[key]] = value;
+    }
+  }
+  var complete = isFinite(cell.a) && isFinite(cell.b) && isFinite(cell.c) &&
+    isFinite(cell.alpha) && isFinite(cell.beta) && isFinite(cell.gamma);
+  return complete ? cell : null;
+}
+
+/** Cartesian position of a fractional coordinate in the triclinic unit cell. */
+function previewCifFractionalToCartesian(cell, fx, fy, fz) {
+  var rad = Math.PI / 180;
+  var ca = Math.cos(cell.alpha * rad);
+  var cb = Math.cos(cell.beta * rad);
+  var cg = Math.cos(cell.gamma * rad);
+  var sg = Math.sin(cell.gamma * rad);
+  if (!isFinite(sg) || Math.abs(sg) < 1e-6) {
+    return { x: NaN, y: NaN, z: NaN };
+  }
+  var volume = Math.sqrt(Math.max(0, 1 - ca * ca - cb * cb - cg * cg +
+    2 * ca * cb * cg));
+  return {
+    x: cell.a * fx + cell.b * cg * fy + cell.c * cb * fz,
+    y: cell.b * sg * fy + cell.c * ((ca - cb * cg) / sg) * fz,
+    z: cell.c * (volume / sg) * fz
+  };
+}
+
+/** Atom records of a CIF file: ``_atom_site_Cartn_x/y/z`` when present,
+    fractional ``_atom_site_fract_x/y/z`` converted through the unit cell
+    otherwise. A row without usable numbers is skipped, never guessed. */
+function previewCifCoordinates(lines) {
+  var atoms = [];
+  var loop = previewCifLoop(lines);
+  if (!loop) {
+    return atoms;
+  }
+  var cartn = loop.cartn[0] !== -1 && loop.cartn[1] !== -1 && loop.cartn[2] !== -1;
+  var fract = !cartn && loop.fract[0] !== -1 && loop.fract[1] !== -1 &&
+    loop.fract[2] !== -1;
+  var cell = fract ? previewCifCell(lines) : null;
+  if (!cartn && !cell) {
+    return atoms;
+  }
+  for (var i = loop.start; i < lines.length; i += 1) {
+    var text = lines[i].trim();
+    if (!text) {
+      continue;
+    }
+    var head = text.charAt(0);
+    if (head === "#" || head === "_" || text.toLowerCase() === "loop_" ||
+        /^data_/i.test(text)) {
+      break; /* end of the atom site loop */
+    }
+    var tokens = text.split(/\s+/);
+    if (tokens.length < loop.width) {
+      break;
+    }
+    var symbol = loop.symbol === -1 ? "" : previewElementSymbol(tokens[loop.symbol]);
+    if (!symbol && loop.label !== -1) {
+      symbol = previewElementFromAtomName(tokens[loop.label]);
+    }
+    if (!symbol) {
+      continue;
+    }
+    var x;
+    var y;
+    var z;
+    if (cartn) {
+      x = previewCifNumber(tokens[loop.cartn[0]]);
+      y = previewCifNumber(tokens[loop.cartn[1]]);
+      z = previewCifNumber(tokens[loop.cartn[2]]);
+    } else {
+      var point = previewCifFractionalToCartesian(cell,
+        previewCifNumber(tokens[loop.fract[0]]),
+        previewCifNumber(tokens[loop.fract[1]]),
+        previewCifNumber(tokens[loop.fract[2]]));
+      x = point.x;
+      y = point.y;
+      z = point.z;
+    }
+    if (!isFinite(x) || !isFinite(y) || !isFinite(z)) {
+      continue;
+    }
+    atoms.push(previewAtomRecord(symbol, x, y, z, atoms.length));
+  }
+  return atoms;
 }
 
 function previewCifSymbols(lines) {
@@ -2152,8 +2423,8 @@ function previewCifSymbols(lines) {
   return symbols;
 }
 
-/** Parsed structure: the text handed to 3Dmol plus the element symbols of the
-    atoms it holds.
+/** Parsed structure: the text handed to 3Dmol, the element symbols of the atoms
+    it holds and the coordinate records the 2D Canvas fallback draws.
 
     `.xyz` is normalised because 3Dmol refuses a file that announces more atoms
     than the buffer holds - exactly what a truncated `.xyz` looks like - and
@@ -2168,22 +2439,32 @@ function previewStructureModel(content, ext, truncated) {
     lines = lines.slice(0, -1);
   }
   if (ext === ".xyz") {
-    var atoms = previewXyzAtoms(lines);
+    var atoms = previewXyzCoordinates(lines);
     var elements = [];
     for (var a = 0; a < atoms.length; a += 1) {
-      elements.push(atoms[a].split(" ")[0]);
+      elements.push(atoms[a].symbol);
     }
+    var atomLines = previewXyzAtoms(lines);
     return {
       symbols: elements,
-      text: atoms.length
-        ? atoms.length + "\n" + (lines[1] || "") + "\n" + atoms.join("\n")
-        : ""
+      text: atomLines.length
+        ? atomLines.length + "\n" + (lines[1] || "") + "\n" + atomLines.join("\n")
+        : "",
+      atoms: atoms
     };
   }
   if (ext === ".pdb") {
-    return { symbols: previewPdbSymbols(lines), text: lines.join("\n") };
+    return {
+      symbols: previewPdbSymbols(lines),
+      text: lines.join("\n"),
+      atoms: previewPdbCoordinates(lines)
+    };
   }
-  return { symbols: previewCifSymbols(lines), text: lines.join("\n") };
+  return {
+    symbols: previewCifSymbols(lines),
+    text: lines.join("\n"),
+    atoms: previewCifCoordinates(lines)
+  };
 }
 
 /** Metadata badge bar of a 3D model: atom count, then the first elements. */
@@ -2255,6 +2536,18 @@ function renderPreviewStructure(payload, entry, ext, parsed) {
     "</div>";
   if (!raw) {
     var style = previewStructureStyle();
+    var mode = previewStructureActiveMode();
+    var webgl = previewStructureWebglSupport();
+    tools += '<div class="preview-view-toggle" role="group" ' +
+      'aria-label="3D WebGL or 2D Canvas renderer">' +
+      '<button type="button" data-structure-mode="3d" class="' +
+        (mode === "3d" ? "is-active" : "") + '"' +
+        (webgl ? "" : ' title="' + escapeHtml(PREVIEW_WEBGL_RETRY_NOTE) + '"') +
+        ">3D WebGL</button>" +
+      '<button type="button" data-structure-mode="2d" class="' +
+        (mode === "2d" ? "is-active" : "") + '" title="' +
+        escapeHtml(PREVIEW_CANVAS_NOTE_TITLE) + '">2D Canvas</button>' +
+    "</div>";
     tools += '<span class="preview-axis">' +
       '<label for="preview-structure-style">Style</label>' +
       '<select id="preview-structure-style" data-structure-style="style">';
@@ -2280,7 +2573,10 @@ function renderPreviewStructure(payload, entry, ext, parsed) {
     "</pre>";
 }
 
-/** 3Dmol.js is injected from its CDN only the first time a structure is opened. */
+/** 3Dmol.js is injected from its CDN only the first time a structure is opened.
+    A CDN that never answers (offline, blocked host) rejects through the
+    timeout, so the caller can hand the structure to the 2D Canvas fallback
+    instead of waiting forever. */
 function load3Dmol() {
   if (window.$3Dmol) {
     return Promise.resolve(window.$3Dmol);
@@ -2289,21 +2585,36 @@ function load3Dmol() {
     return structureLibraryPromise;
   }
   structureLibraryPromise = new Promise(function (resolve, reject) {
+    var settled = false;
+    var timer = null;
+    var finish = function (error) {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer !== null && typeof window.clearTimeout === "function") {
+        window.clearTimeout(timer);
+      }
+      if (error) {
+        reject(error);
+      } else {
+        resolve(window.$3Dmol);
+      }
+    };
     var script = document.createElement("script");
     script.src = PREVIEW_3DMOL_URL;
     script.async = true;
     script.setAttribute("data-3dmol-js", "true");
     script.onload = function () {
-      if (window.$3Dmol) {
-        resolve(window.$3Dmol);
-      } else {
-        reject(new Error("3Dmol.js did not initialise"));
-      }
+      finish(window.$3Dmol ? null : new Error("3Dmol.js did not initialise"));
     };
     script.onerror = function () {
-      reject(new Error("3Dmol.js failed to load"));
+      finish(new Error("3Dmol.js failed to load"));
     };
     document.head.appendChild(script);
+    timer = window.setTimeout(function () {
+      finish(new Error("3Dmol.js timed out after loading"));
+    }, PREVIEW_3DMOL_TIMEOUT_MS);
   });
   structureLibraryPromise.catch(function () {
     structureLibraryPromise = null; /* allow a retry on the next structure */
@@ -2325,8 +2636,17 @@ function previewStructureStyleSpec(style) {
   };
 }
 
-/** Re-style the live model after the style selector changed: no re-render. */
+/** Re-style the live model after the style selector changed: no re-render.
+    The 2D Canvas fallback repaints its own atoms/bonds for the same styles. */
 function applyPreviewStructureStyle() {
+  if (structureCanvasView) {
+    try {
+      structureCanvasView.setStyle(previewStructureStyle());
+    } catch (error) {
+      /* the canvas was destroyed while the style changed */
+    }
+    return;
+  }
   var viewer = structureViewer;
   if (!viewer) {
     return;
@@ -2339,34 +2659,779 @@ function applyPreviewStructureStyle() {
   }
 }
 
-/** True when the browser hands out a WebGL context at all. 3Dmol 3.0.0 logs
+/** Drop one WebGL context at once: a browser hands out only a handful of live
+    contexts, so neither the probe nor a torn-down viewer may keep its own. */
+function releasePreviewWebglContext(context) {
+  if (!context) {
+    return;
+  }
+  try {
+    var lose = context.getExtension("WEBGL_lose_context");
+    if (lose) {
+      lose.loseContext();
+    }
+  } catch (error) {
+    /* the context is already lost or not releasable */
+  }
+}
+
+/** True when the browser hands out a usable WebGL context. 3Dmol 3.0.0 logs
     and swallows a failed context creation and then dereferences the null
-    context (``clearDepth``), so the capability is probed first: a browser
-    without WebGL gets an explanation instead of that TypeError. */
+    context (``clearDepth``), so the capability is probed on a detached canvas
+    first: the probe rejects a null or already-lost context and releases the
+    context it created immediately. A browser that throws while probing is
+    treated as having no WebGL. */
 function previewWebglAvailable() {
   var kinds = ["webgl2", "webgl", "experimental-webgl"];
-  for (var i = 0; i < kinds.length; i += 1) {
-    var canvas = document.createElement("canvas");
-    var context = null;
-    try {
-      context = canvas.getContext(kinds[i], { failIfMajorPerformanceCaveat: false });
-    } catch (error) {
-      context = null; /* an unknown context name can throw */
-    }
-    if (!context) {
-      continue;
-    }
-    try {
-      var lose = context.getExtension("WEBGL_lose_context");
-      if (lose) {
-        lose.loseContext(); /* the probe must not hold one of the few contexts */
+  try {
+    for (var i = 0; i < kinds.length; i += 1) {
+      var canvas = document.createElement("canvas");
+      var context = null;
+      try {
+        context = canvas.getContext(kinds[i], { failIfMajorPerformanceCaveat: false });
+      } catch (error) {
+        context = null; /* an unknown context name can throw */
       }
-    } catch (error) {
-      /* nothing to release */
+      if (!context) {
+        continue;
+      }
+      var lost = false;
+      try {
+        lost = typeof context.isContextLost === "function" && context.isContextLost();
+      } catch (error) {
+        lost = false;
+      }
+      releasePreviewWebglContext(context);
+      if (!lost) {
+        return true;
+      }
     }
-    return true;
+  } catch (error) {
+    return false; /* a browser that throws while probing has no WebGL */
   }
   return false;
+}
+
+/** Cached WebGL answer: the toolbar needs it to explain the 3D WebGL button.
+    ``refresh`` re-probes on an explicit click, which is the only retry path. */
+function previewStructureWebglSupport(refresh) {
+  if (refresh || structureWebglSupport === null) {
+    structureWebglSupport = previewWebglAvailable();
+  }
+  return structureWebglSupport;
+}
+
+/** Renderer the toolbar highlights: the user's choice, else 3D when WebGL works. */
+function previewStructureActiveMode() {
+  if (previewState.structureMode === "2d" || previewState.structureMode === "3d") {
+    return previewState.structureMode;
+  }
+  return previewStructureWebglSupport() ? "3d" : "2d";
+}
+
+/** Reflect a renderer switch on the toolbar pills without a full re-render. */
+function setPreviewStructureModeUi(mode, note) {
+  if (!previewEls.body || typeof previewEls.body.querySelectorAll !== "function") {
+    return;
+  }
+  var buttons = previewEls.body.querySelectorAll("[data-structure-mode]");
+  for (var i = 0; i < buttons.length; i += 1) {
+    var button = buttons[i];
+    var value = button.getAttribute("data-structure-mode");
+    if (typeof button.classList.toggle === "function") {
+      button.classList.toggle("is-active", value === mode);
+    }
+    if (value === "3d") {
+      if (note) {
+        button.setAttribute("title", note);
+      } else if (previewStructureWebglSupport()) {
+        button.removeAttribute("title");
+      }
+    }
+  }
+}
+
+/* ------------------------------------------- 2D Canvas structure fallback */
+/** Covalent radius (Angstrom) used to decide whether two atoms are bonded. */
+function previewCovalentRadius(symbol) {
+  var value = PREVIEW_COVALENT_RADII[symbol];
+  return typeof value === "number" ? value : PREVIEW_COVALENT_RADIUS_DEFAULT;
+}
+
+/** Van der Waals radius (Angstrom) driving the drawn sphere size. */
+function previewAtomRadius(symbol) {
+  var value = PREVIEW_ATOM_RADII[symbol];
+  return typeof value === "number" ? value : PREVIEW_ATOM_RADIUS_DEFAULT;
+}
+
+/** CPK colour of an element, as 3Dmol's Jmol colour scheme paints it. */
+function previewAtomColor(symbol) {
+  return PREVIEW_ATOM_COLORS[symbol] || PREVIEW_ATOM_COLOR_DEFAULT;
+}
+
+/** Label ink that stays readable on a sphere of the given colour. */
+function previewReadableInk(hex) {
+  var value = parseInt(String(hex || "").slice(1), 16);
+  if (!isFinite(value)) {
+    return "#f8fafc";
+  }
+  var red = (value >> 16) & 255;
+  var green = (value >> 8) & 255;
+  var blue = value & 255;
+  return (red * 299 + green * 587 + blue * 114) / 1000 > 150
+    ? "#0b1220"
+    : "#f8fafc";
+}
+
+/** Covalent bonds of a structure as ``{a, b}`` array positions: two atoms are
+    bonded when their distance sits between PREVIEW_BOND_MIN_DISTANCE and the
+    sum of their covalent radii plus PREVIEW_BOND_TOLERANCE. Inference stops at
+    PREVIEW_CANVAS_MAX_ATOMS / PREVIEW_CANVAS_MAX_BONDS, so a 50 000-atom PDB
+    stays responsive instead of freezing the tab. */
+function previewStructureBonds(atoms) {
+  var bonds = [];
+  var list = atoms || [];
+  var limit = Math.min(list.length, PREVIEW_CANVAS_MAX_ATOMS);
+  var maxBonds = PREVIEW_CANVAS_MAX_BONDS;
+  var tolerance = PREVIEW_BOND_TOLERANCE;
+  var minSquared = PREVIEW_BOND_MIN_DISTANCE * PREVIEW_BOND_MIN_DISTANCE;
+  /* 2500 atoms sweep up to 3.1 M pairs, so the radii are resolved once and the
+     caps/tolerance are held in locals instead of being looked up per pair. */
+  var radii = [];
+  for (var k = 0; k < limit; k += 1) {
+    radii.push(previewCovalentRadius(list[k].symbol));
+  }
+  for (var i = 0; i < limit; i += 1) {
+    var near = list[i];
+    var base = radii[i] + tolerance;
+    for (var j = i + 1; j < limit; j += 1) {
+      var far = list[j];
+      var dx = near.x - far.x;
+      var dy = near.y - far.y;
+      var dz = near.z - far.z;
+      var distance = dx * dx + dy * dy + dz * dz;
+      var reach = base + radii[j];
+      if (distance > reach * reach || distance < minSquared) {
+        continue;
+      }
+      bonds.push({ a: i, b: j });
+      if (bonds.length >= maxBonds) {
+        return bonds;
+      }
+    }
+  }
+  return bonds;
+}
+
+/** Centroid of a structure: the point the 3D rotation turns around. */
+function previewStructureCenter(atoms) {
+  var list = atoms || [];
+  if (!list.length) {
+    return { x: 0, y: 0, z: 0 };
+  }
+  var x = 0;
+  var y = 0;
+  var z = 0;
+  for (var i = 0; i < list.length; i += 1) {
+    x += list[i].x;
+    y += list[i].y;
+    z += list[i].z;
+  }
+  return { x: x / list.length, y: y / list.length, z: z / list.length };
+}
+
+/** Largest distance from the centroid: the fit radius of the view. */
+function previewStructureExtent(atoms, center) {
+  var list = atoms || [];
+  var squared = 0;
+  for (var i = 0; i < list.length; i += 1) {
+    var dx = list[i].x - center.x;
+    var dy = list[i].y - center.y;
+    var dz = list[i].z - center.z;
+    squared = Math.max(squared, dx * dx + dy * dy + dz * dz);
+  }
+  return Math.max(Math.sqrt(squared), 1); /* a single atom still needs a fit */
+}
+
+/** Rotation matrix of the 2D viewer: yaw about Y, then pitch about X. */
+function previewRotationMatrix(yaw, pitch) {
+  var cy = Math.cos(yaw);
+  var sy = Math.sin(yaw);
+  var cp = Math.cos(pitch);
+  var sp = Math.sin(pitch);
+  return [
+    cy, 0, sy,
+    sp * sy, cp, -sp * cy,
+    -cp * sy, sp, cp * cy
+  ];
+}
+
+/** Apply one 3x3 row-major rotation matrix to a point. */
+function previewApplyMatrix(matrix, x, y, z) {
+  return {
+    x: matrix[0] * x + matrix[1] * y + matrix[2] * z,
+    y: matrix[3] * x + matrix[4] * y + matrix[5] * z,
+    z: matrix[6] * x + matrix[7] * y + matrix[8] * z
+  };
+}
+
+/** Screen position of one atom for a view {matrix, scale, camera, cx, cy,
+    panX, panY, center}: pure math, so the projection is testable headless. The
+    camera sits ``camera`` Angstrom down +Z, so a bigger rotated z is nearer. */
+function previewProjectAtom(atom, view) {
+  var turned = previewApplyMatrix(view.matrix,
+    atom.x - view.center.x, atom.y - view.center.y, atom.z - view.center.z);
+  var depth = Math.max(view.camera - turned.z, view.camera * 0.05);
+  var factor = view.camera / depth;
+  return {
+    x: view.cx + view.panX + turned.x * view.scale * factor,
+    y: view.cy + view.panY - turned.y * view.scale * factor,
+    z: turned.z,
+    factor: factor
+  };
+}
+
+/** Every drawn atom projected and depth-sorted (farthest first), with its
+    screen radius: the pure half of the painter's-algorithm draw loop. */
+function previewProjectStructure(atoms, view, radiusFactor) {
+  var list = atoms || [];
+  var count = Math.min(list.length, PREVIEW_CANVAS_MAX_ATOMS);
+  var screen = [];
+  for (var i = 0; i < count; i += 1) {
+    var atom = list[i];
+    var point = previewProjectAtom(atom, view);
+    screen.push({
+      atom: atom,
+      index: i,
+      x: point.x,
+      y: point.y,
+      depth: point.z,
+      factor: point.factor,
+      radius: previewAtomRadius(atom.symbol) * radiusFactor * view.scale *
+        point.factor
+    });
+  }
+  screen.sort(function (left, right) {
+    return left.depth - right.depth;
+  });
+  return screen;
+}
+
+/** One shaded sphere: flat CPK colour, a rim, then a soft highlight. */
+function previewPaintAtom(context, entry, style) {
+  var radius = Math.max(entry.radius, style === "line" ? 1 : 1.6);
+  var color = previewAtomColor(entry.atom.symbol);
+  context.beginPath();
+  context.arc(entry.x, entry.y, radius, 0, Math.PI * 2);
+  context.fillStyle = color;
+  context.fill();
+  context.lineWidth = Math.max(0.5, radius * 0.08);
+  context.strokeStyle = "rgba(2, 6, 23, 0.55)";
+  context.stroke();
+  if (style !== "line" && radius > 3) {
+    context.beginPath();
+    context.arc(entry.x - radius * 0.3, entry.y - radius * 0.3, radius * 0.4,
+      0, Math.PI * 2);
+    context.fillStyle = "rgba(255, 255, 255, 0.3)";
+    context.fill();
+  }
+}
+
+/** One bond as two half-sticks tinted like the atom each half starts from. */
+function previewPaintBond(context, item) {
+  var midX = (item.from.x + item.to.x) / 2;
+  var midY = (item.from.y + item.to.y) / 2;
+  context.lineWidth = Math.max(1, item.width);
+  context.lineCap = "round";
+  context.beginPath();
+  context.moveTo(item.from.x, item.from.y);
+  context.lineTo(midX, midY);
+  context.strokeStyle = previewAtomColor(item.from.atom.symbol);
+  context.stroke();
+  context.beginPath();
+  context.moveTo(midX, midY);
+  context.lineTo(item.to.x, item.to.y);
+  context.strokeStyle = previewAtomColor(item.to.atom.symbol);
+  context.stroke();
+}
+
+/** Hover/selection ring around one projected atom. */
+function previewPaintRing(context, entry, color) {
+  context.beginPath();
+  context.arc(entry.x, entry.y, Math.max(entry.radius + 3, 5), 0, Math.PI * 2);
+  context.lineWidth = 2;
+  context.strokeStyle = color;
+  context.stroke();
+}
+
+/** Interactive 2D Canvas structure viewer.
+    A software fallback for atoms, bonds and coordinates: it has none of WebGL's
+    shading, surfaces or ribbons, but rotation, zoom, pan, hover inspection and
+    the three style presets work offline with no dependency. It draws the parsed
+    model's own coordinate records, so the payload is never touched. */
+function createPreviewStructureCanvas(host, model) {
+  var atoms = (model && model.atoms) || [];
+  if (!host || !atoms.length || typeof document.createElement !== "function") {
+    return null;
+  }
+  var canvas = document.createElement("canvas");
+  var context = null;
+  try {
+    context = canvas.getContext("2d");
+  } catch (error) {
+    context = null; /* a browser without canvas 2D cannot run the fallback */
+  }
+  if (!context) {
+    return null;
+  }
+
+  var bonds = previewStructureBonds(atoms);
+  var center = previewStructureCenter(atoms);
+  var extent = previewStructureExtent(atoms, center);
+  var style = previewStructureStyle();
+  var showLabels = false;
+  var yaw = 0.55;
+  var pitch = -0.32;
+  var zoom = 1;
+  var panX = 0;
+  var panY = 0;
+  var width = 0;
+  var height = 0;
+  var ratio = 1;
+  var frame = 0;
+  var drag = "";
+  var lastX = 0;
+  var lastY = 0;
+  var moved = false;
+  var hovered = -1;
+  var selected = -1;
+  var screen = [];
+  var listeners = [];
+  var destroyed = false;
+  var view = {
+    matrix: previewRotationMatrix(yaw, pitch),
+    scale: 1,
+    camera: PREVIEW_CANVAS_CAMERA * extent,
+    cx: 0,
+    cy: 0,
+    panX: 0,
+    panY: 0,
+    center: center
+  };
+
+  function node(tag, className, label) {
+    var created = document.createElement(tag);
+    created.className = className;
+    if (label) {
+      created.textContent = label;
+    }
+    return created;
+  }
+
+  host.innerHTML = "";
+  canvas.className = "preview-canvas";
+  if (canvas.style) {
+    canvas.style.display = "block";
+    canvas.style.width = "100%";
+    canvas.style.height = "100%";
+    canvas.style.touchAction = "none";
+    canvas.style.cursor = "grab";
+  }
+  host.appendChild(canvas);
+
+  var tip = node("div", "preview-structure-tip", "");
+  tip.hidden = true;
+  host.appendChild(tip);
+
+  var bar = node("div", "preview-structure-overlay", "");
+  var tooDense = atoms.length > PREVIEW_CANVAS_LABEL_MAX_ATOMS;
+  var labelsBox = node("label", "preview-check", "");
+  labelsBox.setAttribute("title",
+    tooDense ? PREVIEW_CANVAS_LABEL_OFF_TITLE : PREVIEW_CANVAS_LABEL_ON_TITLE);
+  var labelsInput = node("input", "", "");
+  labelsInput.type = "checkbox";
+  labelsInput.setAttribute("data-structure-labels", "true");
+  labelsInput.disabled = tooDense; /* unchecked: the structure is too dense */
+  if (tooDense && labelsBox.classList) {
+    labelsBox.classList.add("is-disabled");
+  }
+  labelsBox.appendChild(labelsInput);
+  labelsBox.appendChild(node("span", "", "Labels"));
+  bar.appendChild(labelsBox);
+  var resetButton = node("button", "preview-pill", "Reset view");
+  resetButton.type = "button";
+  resetButton.setAttribute("data-structure-reset", "true");
+  resetButton.setAttribute("title", "Reset rotation, zoom and pan");
+  bar.appendChild(resetButton);
+
+  /* The caps stay out of the canvas prose: a compact Capped pill reports the
+     exact counts in its tooltip only when a limit actually bites. */
+  var drawn = Math.min(atoms.length, PREVIEW_CANVAS_MAX_ATOMS);
+  var capped = [];
+  if (drawn < atoms.length) {
+    capped.push("Showing the first " + drawn + " of " + atoms.length + " atoms");
+  }
+  if (bonds.length >= PREVIEW_CANVAS_MAX_BONDS) {
+    capped.push("Bond inference capped at " + PREVIEW_CANVAS_MAX_BONDS + " bonds");
+  }
+  if (capped.length) {
+    var cappedPill = node("span", "preview-pill", "Capped");
+    cappedPill.setAttribute("data-structure-capped", "true");
+    cappedPill.setAttribute("title", capped.join(". "));
+    bar.appendChild(cappedPill);
+  }
+  host.appendChild(bar);
+
+  host.appendChild(node("p", "preview-structure-note", PREVIEW_CANVAS_NOTE));
+
+  /** Fit the backing store to the container and the device pixel ratio. */
+  function measure() {
+    var nextWidth = host.clientWidth > 0 ? host.clientWidth : 640;
+    var nextHeight = host.clientHeight > 0 ? host.clientHeight : 460;
+    var nextRatio = Math.min(window.devicePixelRatio || 1, 3);
+    if (nextWidth === width && nextHeight === height && nextRatio === ratio) {
+      return;
+    }
+    width = nextWidth;
+    height = nextHeight;
+    ratio = nextRatio;
+    canvas.width = Math.max(1, Math.round(width * ratio));
+    canvas.height = Math.max(1, Math.round(height * ratio));
+  }
+
+  function paint() {
+    frame = 0;
+    if (destroyed) {
+      return;
+    }
+    measure();
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    context.clearRect(0, 0, width, height);
+    context.fillStyle = PREVIEW_CANVAS_BACKGROUND;
+    context.fillRect(0, 0, width, height);
+
+    var sphere = style === "sphere";
+    view.matrix = previewRotationMatrix(yaw, pitch);
+    view.scale = (Math.min(width, height) * 0.42 * zoom) / extent;
+    view.cx = width / 2;
+    view.cy = height / 2;
+    view.panX = panX;
+    view.panY = panY;
+    screen = previewProjectStructure(atoms, view,
+      sphere ? 1 : (style === "line" ? 0.1 : 0.28));
+
+    var items = [];
+    if (!sphere) {
+      var byPosition = [];
+      for (var s = 0; s < screen.length; s += 1) {
+        byPosition[screen[s].index] = screen[s];
+      }
+      var stick = (style === "line" ? 0.06 : 0.16) * view.scale;
+      for (var b = 0; b < bonds.length; b += 1) {
+        var from = byPosition[bonds[b].a];
+        var to = byPosition[bonds[b].b];
+        if (!from || !to) {
+          continue;
+        }
+        items.push({
+          kind: "bond",
+          depth: (from.depth + to.depth) / 2,
+          from: from,
+          to: to,
+          width: stick * (from.factor + to.factor) / 2
+        });
+      }
+    }
+    for (var a = 0; a < screen.length; a += 1) {
+      items.push({ kind: "atom", depth: screen[a].depth, entry: screen[a] });
+    }
+    /* Painter's algorithm: farthest first, bonds before spheres at equal depth
+       so a sphere always covers the half-bond that sits behind it. */
+    items.sort(function (left, right) {
+      if (left.depth !== right.depth) {
+        return left.depth - right.depth;
+      }
+      return (left.kind === "bond" ? 0 : 1) - (right.kind === "bond" ? 0 : 1);
+    });
+    for (var i = 0; i < items.length; i += 1) {
+      if (items[i].kind === "bond") {
+        previewPaintBond(context, items[i]);
+      } else {
+        previewPaintAtom(context, items[i].entry, style);
+      }
+    }
+    if (showLabels && atoms.length <= PREVIEW_CANVAS_LABEL_MAX_ATOMS) {
+      context.textAlign = "center";
+      context.textBaseline = "middle";
+      for (var l = 0; l < screen.length; l += 1) {
+        var label = screen[l];
+        context.font = "700 " +
+          Math.max(9, Math.round(Math.min(label.radius, 16))) +
+          "px system-ui, sans-serif";
+        context.fillStyle = previewReadableInk(previewAtomColor(label.atom.symbol));
+        context.fillText(label.atom.symbol, label.x, label.y);
+      }
+    }
+    paintHighlight();
+  }
+
+  function paintHighlight() {
+    for (var i = 0; i < screen.length; i += 1) {
+      if (screen[i].index === selected) {
+        previewPaintRing(context, screen[i], "#f8fafc");
+      } else if (screen[i].index === hovered) {
+        previewPaintRing(context, screen[i], "#fbbf24");
+      }
+    }
+  }
+
+  /** Redraw once per frame however many pointer events arrive. */
+  function schedule() {
+    if (destroyed || frame) {
+      return;
+    }
+    if (typeof window.requestAnimationFrame !== "function") {
+      paint();
+      return;
+    }
+    frame = window.requestAnimationFrame(paint);
+  }
+
+  /** Nearest atom under a canvas point, nearest-first because ``screen`` is
+      sorted farthest-first. */
+  function atomAt(x, y) {
+    for (var i = screen.length - 1; i >= 0; i -= 1) {
+      var entry = screen[i];
+      var reach = Math.max(entry.radius, 6);
+      var dx = entry.x - x;
+      var dy = entry.y - y;
+      if (dx * dx + dy * dy <= reach * reach) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  function entryFor(index) {
+    for (var i = 0; i < screen.length; i += 1) {
+      if (screen[i].index === index) {
+        return screen[i];
+      }
+    }
+    return null;
+  }
+
+  /** Pointer position in the canvas' own CSS pixels. */
+  function pointerAt(event) {
+    var box = typeof canvas.getBoundingClientRect === "function"
+      ? canvas.getBoundingClientRect()
+      : { left: 0, top: 0 };
+    return {
+      x: (event.clientX || 0) - (box.left || 0),
+      y: (event.clientY || 0) - (box.top || 0)
+    };
+  }
+
+  /** "O #0  (0.000, 0.000, 0.000)": element, atom index and XYZ coordinates. */
+  function describe(entry) {
+    var atom = entry.atom;
+    return atom.symbol + " #" + atom.index + "  (" + atom.x.toFixed(3) + ", " +
+      atom.y.toFixed(3) + ", " + atom.z.toFixed(3) + ")";
+  }
+
+  function showTip(entry) {
+    if (!entry) {
+      tip.hidden = true;
+      tip.textContent = "";
+      return;
+    }
+    tip.hidden = false;
+    tip.textContent = describe(entry);
+    if (tip.style) {
+      tip.style.left = Math.min(Math.max(entry.x + 12, 8), Math.max(width - 190, 8)) +
+        "px";
+      tip.style.top = Math.min(Math.max(entry.y - 30, 8), Math.max(height - 36, 8)) +
+        "px";
+    }
+  }
+
+  function onPointerDown(event) {
+    if (event.button !== undefined && event.button > 2) {
+      return;
+    }
+    var point = pointerAt(event);
+    drag = event.shiftKey || event.button === 2 ? "pan" : "rotate";
+    lastX = point.x;
+    lastY = point.y;
+    moved = false;
+    if (canvas.style) {
+      canvas.style.cursor = "grabbing";
+    }
+  }
+
+  function onPointerMove(event) {
+    var point = pointerAt(event);
+    if (drag) {
+      var dx = point.x - lastX;
+      var dy = point.y - lastY;
+      lastX = point.x;
+      lastY = point.y;
+      if (dx || dy) {
+        moved = true;
+      }
+      if (drag === "pan") {
+        panX += dx;
+        panY += dy;
+      } else {
+        yaw += dx * 0.01;
+        pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, pitch + dy * 0.01));
+      }
+      schedule();
+      return;
+    }
+    var entry = atomAt(point.x, point.y);
+    var index = entry ? entry.index : -1;
+    if (index !== hovered) {
+      hovered = index;
+      schedule();
+    }
+    showTip(selected === -1 ? entry : entryFor(selected));
+  }
+
+  function onPointerUp(event) {
+    if (!drag) {
+      return;
+    }
+    var point = pointerAt(event);
+    var dragged = moved;
+    drag = "";
+    if (canvas.style) {
+      canvas.style.cursor = "grab";
+    }
+    if (dragged) {
+      return; /* a drag is not a selection */
+    }
+    var entry = atomAt(point.x, point.y);
+    selected = entry && selected !== entry.index ? entry.index : -1;
+    showTip(selected === -1 ? null : entry);
+    schedule();
+  }
+
+  function onPointerLeave() {
+    if (drag) {
+      return;
+    }
+    hovered = -1;
+    schedule();
+    showTip(selected === -1 ? null : entryFor(selected));
+  }
+
+  function onWheel(event) {
+    if (typeof event.preventDefault === "function") {
+      event.preventDefault();
+    }
+    zoom = Math.max(PREVIEW_CANVAS_MIN_ZOOM, Math.min(PREVIEW_CANVAS_MAX_ZOOM,
+      zoom * (event.deltaY > 0 ? 0.9 : 1.1)));
+    schedule();
+  }
+
+  function onContextMenu(event) {
+    if (typeof event.preventDefault === "function") {
+      event.preventDefault(); /* right-drag pans instead of opening a menu */
+    }
+  }
+
+  function resetView() {
+    yaw = 0.55;
+    pitch = -0.32;
+    zoom = 1;
+    panX = 0;
+    panY = 0;
+    hovered = -1;
+    selected = -1;
+    showTip(null);
+    schedule();
+  }
+
+  function setLabels(on) {
+    showLabels = !!on;
+    schedule();
+  }
+
+  function onLabels() {
+    setLabels(!!labelsInput.checked);
+  }
+
+  function listen(target, type, handler, options) {
+    if (!target || typeof target.addEventListener !== "function") {
+      return;
+    }
+    target.addEventListener(type, handler, options);
+    listeners.push({
+      target: target, type: type, handler: handler, options: options
+    });
+  }
+
+  listen(canvas, "pointerdown", onPointerDown, false);
+  listen(canvas, "pointermove", onPointerMove, false);
+  listen(canvas, "pointerup", onPointerUp, false);
+  listen(canvas, "pointercancel", onPointerUp, false);
+  listen(canvas, "pointerleave", onPointerLeave, false);
+  listen(canvas, "wheel", onWheel, { passive: false });
+  listen(canvas, "contextmenu", onContextMenu, false);
+  listen(resetButton, "click", resetView, false);
+  listen(labelsInput, "change", onLabels, false);
+
+  var observer = null;
+  if (typeof ResizeObserver === "function") {
+    observer = new ResizeObserver(function () {
+      schedule();
+    });
+    if (typeof observer.observe === "function") {
+      observer.observe(host);
+    }
+  } else {
+    listen(window, "resize", function () {
+      schedule();
+    }, false);
+  }
+
+  function destroy() {
+    destroyed = true;
+    if (frame && typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(frame);
+    }
+    frame = 0;
+    if (observer && typeof observer.disconnect === "function") {
+      observer.disconnect();
+    }
+    observer = null;
+    for (var i = 0; i < listeners.length; i += 1) {
+      try {
+        listeners[i].target.removeEventListener(listeners[i].type,
+          listeners[i].handler, listeners[i].options);
+      } catch (error) {
+        /* the node was already detached */
+      }
+    }
+    listeners = [];
+    screen = [];
+    if (host) {
+      host.innerHTML = "";
+    }
+  }
+
+  schedule();
+  return {
+    /** Repaint for the #preview-structure-style selection (no re-parse). */
+    setStyle: function (next) {
+      style = next === "sphere" || next === "line" ? next : "ballstick";
+      schedule();
+    },
+    setLabels: setLabels,
+    reset: resetView,
+    destroy: destroy
+  };
 }
 
 /** 3Dmol sizes its canvas from the container, so the container must be attached
@@ -2386,6 +3451,74 @@ function whenPreviewStructureReady(host, token, run, attempt) {
   });
 }
 
+/** A GPU process crash (``STATUS_STACK_OVERFLOW`` on some Adreno drivers) takes
+    3Dmol's WebGL context with it: the listener on the rendered canvas hands the
+    structure to the 2D Canvas fallback instead of leaving a dead canvas. */
+function watchPreviewWebglLoss(host, handler) {
+  var canvas = host ? host.querySelector("canvas") : null;
+  if (!canvas || typeof canvas.addEventListener !== "function") {
+    return;
+  }
+  removePreviewWebglLossWatcher();
+  canvas.addEventListener("webglcontextlost", handler, false);
+  structureLossWatcher = { canvas: canvas, handler: handler };
+}
+
+/** Drop the context-loss listener before its canvas leaves the DOM. */
+function removePreviewWebglLossWatcher() {
+  if (!structureLossWatcher) {
+    return;
+  }
+  try {
+    structureLossWatcher.canvas.removeEventListener("webglcontextlost",
+      structureLossWatcher.handler, false);
+  } catch (error) {
+    /* the canvas is already gone */
+  }
+  structureLossWatcher = null;
+}
+
+/** Drop a viewer that failed to build, plus every canvas it left in ``host``:
+    3Dmol 3.0.0 allocates its canvas and GL state before parsing, so a file its
+    parser rejects leaves a half-built viewer that would keep rendering with
+    unbound buffers. The WebGL contexts go first (a browser hands out only a
+    handful), then the container is emptied so the Canvas fallback starts clean. */
+function discardPreviewViewer(viewer, host) {
+  if (structureViewer === viewer) {
+    structureViewer = null;
+  }
+  removePreviewWebglLossWatcher();
+  if (viewer) {
+    try {
+      if (typeof viewer.destroy === "function") {
+        viewer.destroy();
+      } else if (typeof viewer.clear === "function") {
+        viewer.clear();
+      }
+    } catch (error) {
+      console.warn("3Dmol viewer teardown failed", error);
+    }
+  }
+  var canvases = host && typeof host.querySelectorAll === "function"
+    ? host.querySelectorAll("canvas")
+    : [];
+  for (var i = 0; canvases && i < canvases.length; i += 1) {
+    try {
+      releasePreviewWebglContext(canvases[i].getContext("webgl2") ||
+        canvases[i].getContext("webgl"));
+    } catch (error) {
+      /* the canvas never got a context */
+    }
+  }
+  if (host) {
+    host.innerHTML = "";
+  }
+}
+
+/** Mount the structure in the 3D WebGL viewer when it can run, else in the 2D
+    Canvas fallback, else in the raw text. Every 3D failure (no WebGL, 3Dmol
+    offline, a viewer that throws, a lost context) lands on Canvas; only a
+    Canvas that cannot start either reveals the untouched text. */
 function mountPreviewStructure(payload, ext, parsed) {
   var host = document.getElementById("preview-structure");
   var statusEl = document.getElementById("preview-structure-status");
@@ -2397,46 +3530,113 @@ function mountPreviewStructure(payload, ext, parsed) {
   var model = parsed ||
     previewStructureModel(payload.content, ext, !!payload.truncated);
 
-  /* Script load failure and a runtime/WebGL/parse failure are distinct: each
-     logs the real error and states its own reason instead of blaming "offline". */
-  function showFallback(message) {
+  function setStatus(message, warn) {
+    if (!statusEl) {
+      return;
+    }
+    statusEl.hidden = !message;
+    if (typeof statusEl.classList.remove === "function") {
+      if (warn) {
+        statusEl.classList.add("is-warn");
+      } else {
+        statusEl.classList.remove("is-warn");
+      }
+    }
+    if (message) {
+      statusEl.textContent = message;
+    }
+  }
+
+  /* Last resort: no renderer could start, so the untouched text is shown. */
+  function showRaw(message) {
+    destroyPreviewStructure();
     if (host) {
       host.hidden = true;
     }
     if (fallbackEl) {
       fallbackEl.hidden = false;
     }
-    if (statusEl) {
-      statusEl.hidden = false;
-      statusEl.classList.add("is-warn");
-      statusEl.textContent = message;
-    }
+    setStatus(message, true);
   }
 
-  function fail(stage, error) {
-    var reason = (error && error.message) || String(error || "unknown error");
-    console.warn("3Dmol preview " + stage + ": " + reason, error);
-    showFallback("The 3D viewer " + stage + ": " + reason +
-      ". Showing the raw structure instead.");
+  /* 2D Canvas software fallback: used when WebGL/3Dmol cannot run and when the
+     user picked it by hand. ``hint`` becomes the 3D pill's tooltip, so an
+     inactive pill explains why. */
+  function mountCanvas(note, hint) {
+    whenPreviewStructureReady(host, token, function () {
+      destroyPreviewStructure();
+      var view = null;
+      try {
+        view = createPreviewStructureCanvas(host, model);
+      } catch (error) {
+        view = null;
+        console.warn("2D Canvas preview could not draw this structure: " +
+          ((error && error.message) || String(error)), error);
+      }
+      if (!view) {
+        showRaw("The 2D Canvas fallback could not start either \u2014 " +
+          "showing the raw structure instead.");
+        return;
+      }
+      structureCanvasView = view;
+      host.hidden = false;
+      if (fallbackEl) {
+        fallbackEl.hidden = true;
+      }
+      setStatus(note || "", !!note);
+      /* The pills follow what is on screen, whatever previewState.structureMode
+         still says ("" or "3d" after a per-file 3Dmol failure). */
+      setPreviewStructureModeUi("2d", hint ||
+        (previewStructureWebglSupport() ? "" : PREVIEW_WEBGL_RETRY_NOTE));
+    });
+  }
+
+  /* A 3D failure mounts the Canvas fallback. It is sticky - every later file
+     starts on Canvas - when WebGL is missing or lost or when 3Dmol itself could
+     not load, because no retry can help. A per-file parse/render throw passes
+     ``persistMode = false``: the fallback is shown for this file only and the
+     next .xyz/.pdb/.cif still opens in 3D. */
+  function fallBackToCanvas(note, stage, error, persistMode) {
+    var reason = (error && error.message) || "";
+    console.warn("3Dmol preview " + stage + (reason ? ": " + reason : ""), error);
+    if (persistMode !== false) {
+      previewState.structureMode = "2d";
+    }
+    mountCanvas(note, persistMode === false ? PREVIEW_CANVAS_RENDER_NOTE : "");
+  }
+
+  /* No coordinate record: neither renderer has anything to draw. */
+  if (!model.atoms || !model.atoms.length) {
+    console.warn("Preview structure has no readable atom coordinates");
+    showRaw("No atom coordinates could be read from this file \u2014 " +
+      "showing the raw text instead.");
+    return;
+  }
+
+  if (previewState.structureMode === "2d") {
+    mountCanvas("");
+    return;
+  }
+  if (previewState.structureMode !== "3d" && !previewStructureWebglSupport()) {
+    fallBackToCanvas(PREVIEW_CANVAS_FALLBACK_WEBGL,
+      "could not start: WebGL is unavailable in this browser");
+    return;
   }
 
   load3Dmol().then(function ($3Dmol) {
     if (token !== previewState.token || !previewEls.body.contains(host)) {
       return; /* another file was selected in the meantime */
     }
-    if (!previewWebglAvailable()) {
-      console.warn(
-        "3Dmol preview could not start: WebGL is unavailable in this browser"
-      );
-      showFallback("This browser cannot start WebGL, which the 3D viewer " +
-        "needs (hardware acceleration may be disabled, or the GPU/driver is " +
-        "blocked). Showing the raw structure instead.");
-      return;
-    }
     whenPreviewStructureReady(host, token, function () {
+      if (!previewStructureWebglSupport()) {
+        fallBackToCanvas(PREVIEW_CANVAS_FALLBACK_WEBGL,
+          "could not start: WebGL is unavailable in this browser");
+        return;
+      }
       destroyPreviewStructure();
+      var viewer = null;
       try {
-        var viewer = $3Dmol.createViewer(host, { backgroundColor: "#0f172a" });
+        viewer = $3Dmol.createViewer(host, { backgroundColor: "#0f172a" });
         structureViewer = viewer;
         viewer.addModel(
           model.text,
@@ -2446,20 +3646,46 @@ function mountPreviewStructure(payload, ext, parsed) {
         viewer.zoomTo();
         viewer.render();
       } catch (error) {
-        fail("could not draw this structure", error);
+        /* 3Dmol 3.0.0 allocates its canvas and GL resources before parsing, so a
+           file its own parser rejects leaves a half-built viewer behind that
+           keeps drawing with unbound buffers (drawArrays INVALID_OPERATION).
+           Tear that viewer down before the Canvas fallback takes the container. */
+        discardPreviewViewer(viewer, host);
+        fallBackToCanvas(PREVIEW_CANVAS_FALLBACK_RENDER,
+          "could not render this file", error, false);
         return;
       }
-      if (statusEl) {
-        statusEl.hidden = true;
-      }
+      watchPreviewWebglLoss(host, function (event) {
+        if (event && typeof event.preventDefault === "function") {
+          event.preventDefault();
+        }
+        structureWebglSupport = false;
+        fallBackToCanvas(PREVIEW_CANVAS_FALLBACK_WEBGL,
+          "lost its WebGL context");
+      });
+      setStatus("", false);
+      setPreviewStructureModeUi("3d", "");
     });
   }, function (error) {
-    fail("could not be loaded", error);
+    fallBackToCanvas(PREVIEW_CANVAS_FALLBACK_LIBRARY,
+      "could not be loaded", error);
   });
 }
 
-/** Release the WebGL context before its container leaves the DOM. */
+/** Release both renderers before their container leaves the DOM: the 2D Canvas
+    state (listeners, animation frame, resize observer) and the 3Dmol/WebGL
+    context, because a browser hands out only a handful of live contexts. */
 function destroyPreviewStructure() {
+  removePreviewWebglLossWatcher();
+  if (structureCanvasView) {
+    var canvasView = structureCanvasView;
+    structureCanvasView = null;
+    try {
+      canvasView.destroy();
+    } catch (error) {
+      console.warn("2D Canvas viewer teardown failed", error);
+    }
+  }
   var viewer = structureViewer;
   if (!viewer) {
     return;
