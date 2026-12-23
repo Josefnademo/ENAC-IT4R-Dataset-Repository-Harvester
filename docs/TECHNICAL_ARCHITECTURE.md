@@ -54,7 +54,7 @@ Browser                  backend/server.py        backend/harvester.py      Upst
 6. **Persistence** — `Storage.upsert_records()` compares each record with the stored row on `TRACKED_FIELDS` and marks it `new`, `updated` or `unchanged` inside one transaction; a single-source snapshot never downgrades a merged row (§5.1).
 7. **Run bookkeeping** — `Storage.record_run()` stores window, filter, per-source status, the three counters, merged count, total records, duration and notes.
 8. **JSON mirror** — `Storage.export_json_mirror(run)` rewrites the snapshot atomically (temp file + `os.replace`).
-9. **Response** — `run`, `counts`, `sources`, `mirror` and the fresh `items` list, so the UI needs no second request; `GET /api/data` only reads SQLite, so F5 can never generate upstream traffic.
+9. **Response** — `run`, `counts`, `sources`, `mirror`, `partition`, `orgunits` and the fresh `items` list, so the UI needs no second request. Before answering, `execute_harvest()` annotates those items with the loaded OrgUnit registry (`registry.annotate()`: `match_method`, `match_status`, `orgunit_uuid`, `orgunit_matches`) and adds `orgunits = registry.summary()`, exactly what `/api/data` serves — the snapshot is only read, the stored rows and both snapshot files stay untouched — so a live harvest leaves the dashboard's OrgUnit state and filters intact; `GET /api/data` only reads SQLite, so F5 can never generate upstream traffic.
 
 ---
 
@@ -70,14 +70,16 @@ through `escapeHtml()` first.
 | Sidebar panel | Contents |
 |---|---|
 | Harvest window | Presets (7/14/30/90 days, 1 year, all time) plus free `From` / `To` inputs. The window drives **both** the live API query and the local display filter, so console and list can never diverge. |
-| Search | Free-text over title, abstract, authors, lab, PI, keywords, file size and extensions (`_search`). Toggles: ENAC Units Only, Has Code Repository, Grant Funded, New / Updated Only. |
+| Search | Free-text over title, abstract, authors, lab, PI, keywords, file size and extensions (`_search`), plus the derived `orgunit_matches` — `faculty`, `institute`, `acronym`, `name`, `unit_type` and every `path` step — so `ENAC` or `IIE` finds a Zenodo row whose published affiliation is only `MACE` (`orgunitMatchParts()`). Toggles: ENAC Units Only, Has Code Repository, Grant Funded, New / Updated Only. |
+| Organisation | §5.4: a native `<details id="org-filters">` collapsed by default whose `<summary>` reads **Organisation filters** and carries the live `(N active)` count (`renderOrgActiveCount()`, set from the five resolved selections on every `render()`). It holds one select per unit dimension — `Faculty / School`, `Institute`, `Lab / Unit`, `Unit type`, `Unit status` — each with an **External / Unmapped** option and a "not reported" option only when needed; one hint line states the registry snapshot or its absence. |
 | Actions | **Run Scraper (Live API)**, CSV export, JSON export. |
 | Hub Metrics | Records in view, distinct labs/units, new/updated counts of the last run, one-line run summary. |
 | Scraper Live Console | Log ring buffer streamed by `/api/logs?since=cursor` (1.5 s while harvesting, 10 s idle, paused while hidden; 400-line DOM cap, auto-scroll only at the bottom). |
 
-The results column holds a summary bar (`N records`, window, per-source counts, snapshot
-time), the resource-type filter pills with live counts and the card list: title → Authors / PI
-/ EPFL labs / ENAC units / Funding → abstract → detail grid (Date, Access & licence, Files,
+The results column holds a summary bar (`N records`, window, the compact `View:` / `DB:`
+counters of §5.3, the snapshot time on the `DB:` line), the resource-type filter pills with
+live counts and the card list: title → Authors / PI
+/ Labs / Parent units / Funding → abstract → detail grid (Date, Access & licence, Files,
 Code) → keyword chips → footer with the identifier (click-to-copy, `Copied DOI`) and the
 outbound links. `Record` always opens the repository page; a `10.5075/epfl.*` handle DOI is not
 repeated as a separate `DOI` link, while a DOI-merged record exposes both `Record` and its
@@ -95,8 +97,7 @@ Renderers are chosen from the `kind` returned by `/api/preview` (`table`, `geojs
 |---|---|---|
 | Resource type (blue) | `.badge-type` | The **exact** repository string (`dataset`, `dataset::geospatial data`, `software::research software`); subtypes are preserved, they explain *why* a record is listed. |
 | Source (gray) | `.badge-source` | `Infoscience (DSpace 7)`, `Zenodo (EPFL Community)` or `Infoscience + Zenodo` for a DOI-merged record. |
-| Lab (red/pink) | `.badge-lab` | EPFL unit acronym (`cris.virtual.department`) or the affiliation string a Zenodo record declares. |
-| Organization (dashed) | `.badge-org` | Parent hierarchy (`cris.virtual.parent-organization`, typically `ENAC`, `SB`, `EPFL`). |
+| CRIS unit (outline) | `.badge-unit` | §5.4: the acronym of every unit the record's `orgunit_matches` resolved to and of the parents above it, deepest first, each acronym once (`renderUnitBadges()`, `renderCollapsibleItems` capped at 4, click-to-search) — the registry `path` without the `EPFL` root. A record the registry did not map to a unit shows **no** badge: there is no "Unmapped" pill, no divider, and no raw address in the header — the published strings stay verbatim in the `Labs` / `Parent units` rows and **External / Unmapped** remains a sidebar option only. |
 | Grant (amber) | `.badge-grant`, `.is-ord` | Funding programme / grant title; ORD, Flagship and Programme entries are highlighted. |
 | Keyword (pill) | `.keyword-chip` | Record subject terms, one chip per term. |
 | Sync (green/amber) | `.badge-new`, `.badge-updated` | Delta state in SQLite (`new` = first time seen, `updated` = a tracked field changed). |
@@ -111,9 +112,9 @@ Renderers are chosen from the `kind` returned by `/api/preview` (`table`, `geojs
 |---|---|---|
 | Abstract | `renderCollapsibleText(item.abstract, 280)` | `Show more` |
 | `Authors` | `renderCollapsibleItems(authors, { maxItems: 6 })` | `+ N more` |
-| `PI / Lab head`, `EPFL labs`, `ENAC units` | `metaList()` → `renderCollapsibleItems(list, { maxItems: 3, charLimit: 180 })` | `+ N more` |
+| `PI / Lab head`, `Labs`, `Parent units` | `metaList()` → `renderCollapsibleItems(uniqueLabels(list), { maxItems: 3, charLimit: 180 })`, values sharing an `affiliationKey()` shown once | `+ N more` |
 | one over-long lab value (> 160 chars) | `metaList()` → `renderCollapsibleText(value, 160)` | `Show more` |
-| Header badges | `renderHeaderBadges()` → `renderCollapsibleItems(affiliations + parent_orgs, { maxItems: 8, charLimit: 115, itemOverhead: 4 })` | `+ N more` |
+| CRIS unit badges | `renderUnitBadges()` → `renderCollapsibleItems(path minus the EPFL root, { maxItems: 4, charLimit: 60, itemOverhead: 4 })` | `+ N more` |
 | `Funding` | `renderFunding()` → `renderCollapsibleItems(labels, { maxItems: 4, charLimit: 200 })` | `+ N more` |
 | Keywords | `renderKeywords()` → `renderCollapsibleItems(chips, { maxItems: 12, charLimit: 125, itemOverhead: 4 })` | `+ N more` |
 
@@ -263,11 +264,62 @@ Two tables, created on first use (`SCHEMA_VERSION = "1.5"`):
 
 ### 5.2 JSON mirror — `data/dataset_cache.json` (human/automation facing)
 
-Rewritten after every harvest through a temp file plus `os.replace`. Top-level keys: `generated_at`, `schema_version` (`"1.5"`), `app`, `record_count`, `counts_by_source`, `counts_by_resource_class`, `source_labels`, `last_run` (`id`, `run_at`, `date_from`, `date_to`, `resource_type`, `zenodo_status`, `infoscience_status`, `new_count`, `updated_count`, `unchanged_count`, `zenodo_found`, `infoscience_found`, `merged_count`, `total_records`, `duration_seconds`, `notes`) and `items` (full `HarvestRecord` dictionaries incl. `window_date`).
+Rewritten after every harvest through a temp file plus `os.replace`. Top-level keys: `generated_at`, `schema_version` (`"1.5"`), `app`, `record_count`, `source_partition`, `counts_by_resource_class`, `source_labels`, `last_run` (`id`, `run_at`, `date_from`, `date_to`, `resource_type`, `zenodo_status`, `infoscience_status`, `new_count`, `updated_count`, `unchanged_count`, `zenodo_found`, `infoscience_found`, `merged_count`, `total_records`, `duration_seconds`, `notes`) and `items` (full `HarvestRecord` dictionaries incl. `window_date`).
 
-`last_run` is the `harvest_runs` row that produced the file, `id` included: `execute_harvest()` copies the `{"id", "coalesced"}` dict returned by `Storage.record_run()` into `run["id"]` **before** `export_json_mirror()`, so a restart or a plain `Storage.last_run()` read yields an identical object. `counts_by_source` counts a DOI-merged record once per source, so its total exceeds `record_count`; `counts_by_resource_class` always sums to `record_count`.
+`last_run` is the `harvest_runs` row that produced the file, `id` included: `execute_harvest()` copies the `{"id", "coalesced"}` dict returned by `Storage.record_run()` into `run["id"]` **before** `export_json_mirror()`, so a restart or a plain `Storage.last_run()` read yields an identical object. `counts_by_resource_class` always sums to `record_count`. When a registry snapshot exists (§5.4), every item also carries the derived unit annotation (`match_method`, `match_status`, `orgunit_uuid`, `orgunit_matches`) — the SQLite row itself is never rewritten; without a snapshot the items are byte-for-byte the stored rows.
 
 **Why both.** SQLite gives transactional upserts, delta bookkeeping and indexed reads for the UI; the JSON mirror gives a diff-friendly artefact other ENAC-IT4R tooling (or `git diff`) can consume without a database driver. Neither store is authoritative upstream data: both are disposable — delete `data/` and the next harvest rebuilds them.
+
+### 5.3 Provenance partition and overlap audit — `backend/audit.py`
+
+`source_partition(records)` (`backend/audit.py`, on top of `models.source_bucket()`) splits the stored rows into four **disjoint** buckets read from `source_keys` alone:
+
+| Key | Meaning | Closed-form relation |
+|---|---|---|
+| `stored_total` | rows in SQLite | `= sum of the four buckets` |
+| `zenodo_only` | `source_keys = ["zenodo"]` | |
+| `infoscience_only` | `source_keys = ["infoscience"]` | |
+| `merged_both` | DOI-merged row carrying both tags | |
+| `other_or_unknown` | unknown, missing or non-list `source_keys` | never guessed into a repository |
+| `zenodo_total` | rows Zenodo contributed | `= zenodo_only + merged_both` |
+| `infoscience_total` | rows Infoscience contributed | `= infoscience_only + merged_both` |
+
+`source_partition()` replaces the mirror's former `counts_by_source` map: it holds the same inclusive per-source counts, but the closed relation above keeps every total reconcilable (`zenodo_total + infoscience_total = stored_total + merged_both − other_or_unknown`). It is published twice from the same function: as `source_partition` in the JSON mirror and as `partition` in the `/api/data` payload. `frontend/app.js` keeps the identical rule in `sourceBucket()`/`partitionOf()`, so the browser can count a filtered view offline and still agree with the server on the whole store.
+
+The dashboard shows the two scopes in `.results-meta-group` as two compact lines (`partitionBreakdown()` in `frontend/app.js`): `View: <z> Z · <i> I · <merged> merged` for the filtered view (the class filter plus the window — the view total is already `#result-count`, so it is not repeated) and `DB: <stored> (<z> Z · <i> I · <merged> merged) · totals Z <zenodo_total> / I <infoscience_total> · <YYYY-MM-DD HH:MM UTC>` for the whole table, from the `/api/data` `partition` field. The trailing timestamp is the mirror/payload `generated_at` printed in UTC by `formatTimestamp()`, and is dropped when it is missing. The `· <unknown> unknown` bucket is appended to either breakdown **only when `other_or_unknown > 0`**, so the live store reads `DB: 770 (254 Z · 318 I · 198 merged) · totals Z 452 / I 516 · 2026-12-22 13:14 UTC`; a tooltip on `.results-meta-group` spells the abbreviations out ("Z = Zenodo-only, I = Infoscience-only, merged = both (in DB via exact DOI)"). The partition stays closed at all times: `z + i + merged + unknown = stored`.
+
+`overlap_report(records, samples=2)` answers "how many stored rows exist in both repositories?" without merging anything:
+
+* `exact_doi` — an identical normalized DOI on an `infoscience_only` row and a `zenodo_only` row. The only proof of an overlap (the merge itself collapses these, so a healthy store reports 0).
+* `concept_version_doi` — both DOIs are `10.5281/zenodo.<n>` but with **different** record ids (Infoscience holds the concept DOI, Zenodo minted the version) and the folded title + year match. An *unverified candidate* for a human.
+* `title_year` — a folded title + four-digit year collision with no shared Zenodo id.
+* `handle_uri` — the same `url` on more than one row (an Infoscience record stored once by handle, once by DOI).
+
+`exclusive.{zenodo_only,infoscience_only}` gives the row count, the reason histogram (`unique_to_repository`, `missing_doi`, `exact_doi`, `concept_version_doi`, `title_year`) and `samples` of each kind; `unverified_overlap_candidates = concept_version_doi + title_year`. The same numbers are printed by `python run.py --audit` (`run_audit()`), which only reads `get_storage().load_records()`.
+
+### 5.4 Local EPFL OrgUnit registry and organisational filters — `backend/orgunits.py`
+
+The organisational filters read a **local registry snapshot** of the Infoscience DSpace-CRIS OrgUnit entities, never the upstream API at request time. `python run.py --orgunits` (`make orgunits`) walks every page of `GET /server/api/discover/search/objects?f.entityType=orgunit,equals&size=100&page=N` (`page.totalPages` drives the walk) through the transport the Infoscience scraper already validated (`scrapers.infoscience.request_search_page`), writes one minified snapshot atomically to `data/orgunits.json` and prints the diff against the stored one (`added`, `removed`, `renamed`, `reparented`, `status_changed`, `metadata_modified`); `--orgunits-diff` prints that report without writing, and `--orgunits-from <dump.json>` reads a local dump instead of the network — both only combine with `--orgunits` or `--orgunits-diff`. A harvest never touches the snapshot. Each unit carries the 22 query columns of `SNAPSHOT_UNIT_FIELDS` (names and localized titles, acronym, type, status, codes, URL, director, the resolved `parent_uuid` / `parent_acronym` / `faculty` / `institute` / `path` / `depth` and the `parent_unresolved` flag) and nothing is invented: the CRIS sentinel `#PLACEHOLDER_PARENT_METADATA_VALUE#` is stripped, absent metadata stays `null`, the tree follows `organization.parentOrganization[].authority`, and a parent whose authority is missing, unknown or not a UUID is flagged rather than guessed (the published `cris.virtual.parent-organization` chain is the only fallback). Because `data/` is git-ignored, a committed copy ships in `assets/seed/orgunits.json` — the directory `ENAC-IT4R-Harvester.spec` already bundles as data — so a fresh clone and a freshly unpacked executable map records offline: `snapshot_candidates()` resolves the local override first, the bundled seed second, and nothing when neither file parses (the app then runs "everything unresolved"). `get_registry()` caches the parsed registry as one `(path, mtime, registry)` tuple rebound under a `threading.Lock`, so concurrent HTTP threads share one registry and a refreshed file is picked up on the next call.
+
+**Matching a stored record.** `OrgUnitRegistry.match_record()` (called by `/api/data`, by `/api/harvest` through `execute_harvest()` and by `export_json_mirror()`, each resolving the registry through `get_registry()` → `annotate()`) adds four derived keys to a row — `match_method`, `match_status`, `orgunit_uuid` and `orgunit_matches` — and never modifies the stored row: SQLite keeps exactly what the scraper wrote. Every string is compared through `normalize_key()` (accents folded, case and spacing ignored, a trailing `.,;` dropped) and read from the row's own `affiliations` / `parent_orgs`, in this order:
+
+| `match_method` | Proof required |
+|---|---|
+| `linked_infoscience` | the row has an Infoscience source (`source_keys` holds `infoscience`): the CRIS `affiliations` / `parent_orgs` are read as the CRIS published them |
+| `exact` | the string is a unit's acronym, canonical name (`name_primary`, `name_en`, any localized `dc.title`) or UUID, **unique** across the registry; an acronym of two characters or fewer ("IA", "IC", "SB", "SV") only matches in the CRIS' own upper case |
+| `hyphen` | the string is a hyphenated code (`EPFL-ENAC-IIC-LSMS`): the longest right-hand part that is a unique registry acronym wins, under the same short-acronym guard |
+| `segment` | the `(…)` tokens and the parts split on `,`, `;`, `/` and `·` are read the same way and the deepest `org_level` wins; a bare `\bepfl\b` mention that names no unit answers with the root |
+| `unmapped` | nothing proved a unit: `orgunit_uuid` is `None` and `orgunit_matches` is `[]` |
+
+There is no fuzzy matching, no edit distance, no DOI or URL guessing and no per-record exception: an external affiliation (`ETH Zurich`, `Agroscope`), a typo (`… de Lausann`), an author name sitting in an `affiliations` field or an Infoscience row that publishes no org metadata stays `unresolved`. A name or acronym shared by two units is ambiguous and matches nothing. Every match records `{uuid, acronym, name, unit_type, active, faculty, institute, path, match_method}`; the list is ordered by method authority, then by specificity (deeper unit first), so `orgunit_uuid` is always `orgunit_matches[0]`. `match_status` reports how far the row got: `mapped` (at least one real unit), `epfl_only` (only the level-1 root answered) or `unresolved`. The root stays a match entry — `Faculty / School = EPFL` keeps selecting those rows — but it is never rendered as a badge.
+
+**Filters and badges.** Three behaviours the dashboard derives from that annotation:
+
+* every active dimension of the **Organisation filters** block must hold on **one single entry** of `orgunit_matches` (`passesOrgFilters()`), never on two entries read apart, so `Faculty / School = EPFL` + `Unit type = LABO` is empty while `ENAC` + `LABO` keeps the rows carrying one ENAC laboratory entry;
+* the card header prints **one clean set** of CRIS unit badges (`renderUnitBadges()`): the acronym of every matched unit and of the parents above it, deepest first, each acronym once, the `EPFL` root never shown — and nothing at all for an unmatched or `epfl_only` row, since the published strings are already in the `Labs` / `Parent units` rows and **External / Unmapped** stays a sidebar filter option;
+* `Labs`, `Parent units` and the `DB: Labs` counter deduplicate on the same normalized key (`affiliationKey()` / `uniqueLabels()`), so `…, Switzerland.` and `…, Switzerland` are one entry while distinct spellings (`… Lausanne` vs `… Lausanne (EPFL)`) stay apart.
+
+The derived `orgunit_matches` fields (`faculty`, `institute`, `acronym`, `name`, `unit_type`, every `path` step) are appended to the search haystack by `orgunitMatchParts()`, so a Zenodo row that only published `MACE` is found by `ENAC` or `IIE`. Nothing stored is ever rewritten.
 
 ---
 
@@ -532,19 +584,21 @@ backdrop click or `Escape`.
 
 | File | Responsibility |
 |---|---|
-| `run.py` | Dashboard launcher: binds the first free port in `8080…8099`, writes `data/instance.json`, opens the browser (`--no-open`, `--port`, `--host`), prints the banner, runs the single-instance handshake, or harvests headless (`--harvest`, `--days`, `--from`/`--to`, `--type`) |
-| `tasks.py` | Task runner: `run`, `test`, `check` (`compileall` + `node --check` + tests), `harvest`, `build` (PyInstaller + zip, `--seed-data`), `clean` |
-| `backend/config.py` | Every tunable: API bases, community id, queries, `RESOURCE_FILTERS`, page sizes/delays, retry policy, `PREVIEW_REGISTRY`, byte budgets, storage paths (`HARVESTER_DB`, `HARVESTER_JSON_MIRROR`) and the frozen-app data directory |
-| `backend/models.py` | `HarvestRecord` + helpers: `clean_text`, `unique`, `split_keywords`, `normalize_doi`, `classify_resource_type`, `canonical_id`, `extract_code_repo_url`, `normalize_code_repo_url`, `merge_records`, `_merge_pair`, `_merge_funding`, `record_from_row` |
+| `run.py` | Dashboard launcher: binds the first free port in `8080…8099`, writes `data/instance.json`, opens the browser (`--no-open`, `--port`, `--host`), prints the banner, runs the single-instance handshake, or harvests headless (`--harvest`, `--days`, `--from`/`--to`, `--type`), audits the store (`--audit`) and refreshes the OrgUnit registry (`--orgunits`, `--orgunits-from`, `--orgunits-diff`, `--orgunits-raw`) |
+| `tasks.py` | Task runner: `run`, `test`, `check` (`compileall` + `node --check` + tests), `harvest`, `audit`, `orgunits`, `build` (PyInstaller + zip, `--seed-data`), `clean` |
+| `backend/config.py` | Every tunable: API bases, community id, queries, `RESOURCE_FILTERS`, page sizes/delays, retry policy, `PREVIEW_REGISTRY`, byte budgets, storage paths (`HARVESTER_DB`, `HARVESTER_JSON_MIRROR`), the OrgUnit snapshot paths (`ORGUNIT_SNAPSHOT_PATH` override, `ORGUNIT_SEED_PATH` bundled seed) and the frozen-app data directory |
+| `backend/models.py` | `HarvestRecord` + helpers: `clean_text`, `unique`, `split_keywords`, `normalize_doi`, `classify_resource_type`, `canonical_id`, `extract_code_repo_url`, `normalize_code_repo_url`, `merge_records`, `_merge_pair`, `_merge_funding`, `record_from_row`, `source_bucket` (`SOURCE_BUCKETS`, `KNOWN_SOURCE_KEYS`) |
 | `backend/scrapers/{zenodo,infoscience}.py` | InvenioRDM client (`links.next` cursor, `X-RateLimit-*` pause, `Retry-After` page retry, date bisection above the 10 000-hit window, `build_file_summary()`) and DSpace 7 client (0-based pages of 100, 6.5 s pacing, fail-fast 429 handling, AWS WAF challenge replay via `curl.exe`, `dc.type` disjunctions) |
-| `backend/harvester.py` | Orchestration: `_run_lock`, `_safe_fetch`, `_listable`, `resolve_window`, `execute_harvest`, run record + mirror export |
+| `backend/harvester.py` | Orchestration: `_run_lock`, `_safe_fetch`, `_listable`, `resolve_window`, `execute_harvest` (which annotates the returned `items` with `get_registry()` and ships `orgunits`), run record + mirror export |
 | `backend/storage.py` | SQLite schema and access (`Storage`; `SCHEMA` applied with `executescript()` on first open): `upsert_records`, `load_records`, `last_run`, `record_run`, `update_file_summary`, `export_json_mirror`, `get_storage` |
+| `backend/audit.py` | Provenance partition (`source_partition()`) and the read-only overlap audit (`overlap_report()`), both over the rows `Storage.load_records()` returns; nothing here writes or merges |
+| `backend/orgunits.py` | §5.4: OrgUnit parsing (`parse_unit`), tree resolution (`resolve_hierarchy`), snapshot build/write/load with the override → bundled seed precedence (`snapshot_candidates`, `_read_snapshot`), `diff_snapshots`, the paged fetch and offline dump readers, `OrgUnitRegistry` (indexes, `match_record`, `annotate`) and the cached `get_registry()` |
 | `backend/preview.py` | Everything in §8: SSRF validation, byte parsers, GeoJSON/CRS transforms, remote ZIP/TAR inspection, TIFF, payload assembly |
 | `backend/logger.py` | `RingBufferHandler` (800 entries) and the log snapshot served by `/api/logs` |
 | `backend/server.py` | `ThreadingHTTPServer` + JSON handler: every `/api/*` route, `/favicon.ico`, static `frontend/` and `assets/` (`Cache-Control: no-store`), error mapping (`PreviewError` → its status, `HarvestBusyError` → 409) |
-| `frontend/{index.html,styles.css}` | Static shell (sidebar, results, preview-modal markup, inline SVG favicon) and the EPFL theme, cards, badges, sticky sidebar, modal, chart/map/3D containers |
+| `frontend/{index.html,styles.css}` | Static shell (sidebar, the collapsed `<details id="org-filters">` Organisation block, results, preview-modal markup, inline SVG favicon) and the EPFL theme, cards, badges (`.badge-unit`), sticky sidebar, modal, chart/map/3D containers |
 | `frontend/preview.js` | The entire overlay (§8): loaders, renderers, cache, teardown |
-| `frontend/app.js` | Data fetching, filtering/sorting, exports, console polling, Hub Metrics, card rendering, collapsible helpers |
+| `frontend/app.js` | Data fetching, filtering/sorting, exports, console polling, Hub Metrics, `sourceBucket()`/`partitionOf()` and the two-scope `View:`/`DB:` counters, the organisational filters (`ORG_DIMENSIONS`, `passesOrgFilters()`, `renderOrgFilters()`, `renderOrgActiveCount()`, `External / Unmapped` options), `orgunitMatchParts()` in `_search`, `renderUnitBadges()` / `unitBadgeLabels()`, `applyPayload()` keeping the registry when a payload omits `orgunits`, card rendering, collapsible helpers |
 
 ---
 
@@ -555,15 +609,24 @@ backdrop click or `Escape`.
 `frontend/preview.js`, then the suite; `tests/test_e2e_playwright.py` self-skips unless `playwright`
 is importable.
 
-`tests/test_models_and_storage.py` locks the model/storage helpers, delta detection, superset DOI merge, mirror rewrites and run retention, plus the desktop packaging and release contracts (frozen paths, port fallback, banner, single-instance handshake, committed icons, spec wiring, favicon, workflow labels, artefact retention, no lint suppressions); `tests/test_harvester.py` funding de-duplication, the shared `Retry-After` reader, unbounded pagination, date splitting above 10 000 hits, 429 retry/back-off and `last_run.id` parity; `tests/test_preview_and_api.py` the SSRF allow-list, `PREVIEW_REGISTRY`, every byte parser, in-memory ZIP/TAR inspection, the 1 MB partial TAR listing, `_fetch_bytes` salvage + deadline, TIFF decoding, GeoJSON sampling and stream recovery, projected-CRS reprojection (EPSG:2056, 21781, 3857 and 27700 → WGS84, with the unknown-CRS guard that must leave a foreign CRS such as 32632 untouched, and the truncated-OSGB36 recovery case) and live `create_server(port=0)` round-trips for every endpoint plus `/favicon.ico`. Its `PreviewStructureGuardTests` also lock the pinned 3Dmol and Leaflet CDN URLs and run `tests/preview_structure_harness.js` in node — a `vm` sandbox with stubbed `document`/`window` — to exercise `mountPreviewStructure()` and `destroyPreviewStructure()` without a browser: WebGL refused, a 0×0 container deferred to the next frame, `Ni1`/`Ni2` labels normalised, and `viewer.destroy()` plus the context release on teardown; that one test skips only when `node` is not on `PATH`. `tests/test_e2e_playwright.py` is the optional Chromium walkthrough of cards, search and the preview modal.
+| Module | Covers |
+|---|---|
+| `tests/test_models_and_storage.py` | Model and storage helpers, delta detection, superset DOI merge, mirror rewrites, run retention, plus the desktop packaging and release contracts (frozen paths, port fallback, single-instance handshake, committed icons, spec wiring, workflow labels, artefact retention, no lint suppressions). |
+| `tests/test_harvester.py` | Funding de-duplication, the shared `Retry-After` reader, unbounded pagination, date splitting above 10 000 hits, 429 retry/back-off and `last_run.id` parity. |
+| `tests/test_preview_and_api.py` | The SSRF allow-list, `PREVIEW_REGISTRY`, every byte parser, ZIP/TAR, TIFF and GeoJSON inspection, the projected-CRS reprojection guard, live `create_server(port=0)` round-trips for every endpoint plus `/favicon.ico`, and the offline `tests/preview_structure_harness.js` (3Dmol and Leaflet mounting in a `vm` sandbox; skipped without `node`). |
+| `tests/test_source_counters.py` | The closed provenance partition, the overlap audit, the mirror's `source_partition`, `run.py --audit` output and the offline `tests/counter_harness.js`. |
+| `tests/test_orgunits.py` | The OrgUnit registry of §5.4: snapshot parsing and sentinel stripping, tree resolution and the six diff categories, the strict matching pipeline with `match_status`, the `/api/data` + `/api/harvest` + mirror annotation with the stored row left raw, the local-override → bundled-seed → `null` precedence, and the offline `tests/orgfilter_harness.js` (unit filters, single-entry matching, the CRIS unit badges, the Labs dedup, the active-filter count). |
+| `tests/test_e2e_playwright.py` | The optional Chromium walkthrough of cards, search, the preview modal and the collapsed Organisation `<details>`; auto-skipped unless `playwright` is installed. |
 
 ---
 
 ## 11. Desktop packaging and release
 
 **Frozen paths.** `config.py` detects a PyInstaller bundle (`is_frozen()`: `getattr(sys, "frozen", False)`):
-`bundle_dir()` is `sys._MEIPASS` (the unpacked data directory) or `BASE_DIR`, so `frontend_dir()` and
-`assets/` resolve identically in source and in the executable; `data_dir()` prefers a `data/`
+`bundle_dir()` is `sys._MEIPASS` (the unpacked data directory) or `BASE_DIR`, so `frontend_dir()`,
+`assets/` and the OrgUnit seed snapshot (`ORGUNIT_SEED_PATH` =
+`bundle_dir()/assets/seed/orgunits.json`) resolve identically in source and in the executable;
+`data_dir()` prefers a `data/`
 folder next to the executable (*portable mode*), then
 `%USERPROFILE%\.enac-it4r-harvester\data` (Windows) or `~/.enac-it4r-harvester/data` (macOS, always
 inside an `.app`) — `USER_STATE_DIRNAME` names that folder. `HARVESTER_DB` and
@@ -581,7 +644,9 @@ when that endpoint answers a JSON body carrying this application's name; a match
 browser closed and `--port` forces a port.
 
 **Spec and build.** `ENAC-IT4R-Harvester.spec` produces a one-file, console-mode bundle (`.exe` on
-Windows, `.app` on macOS): `frontend/` and `assets/` are added as data, the dynamically imported stdlib
+Windows, `.app` on macOS): `frontend/` and `assets/` are added as data — the whole directory, so the
+OrgUnit seed snapshot `assets/seed/orgunits.json` travels inside the executable and a freshly
+unpacked build maps records before any `--orgunits` refresh — the dynamically imported stdlib
 modules (`sqlite3`, `xml.etree.ElementTree`, `bz2`/`lzma`, `email`, `http.client`, …) are listed in
 `hiddenimports`, `console=True` keeps the log window, and the committed artwork is embedded as-is —
 `assets/icon.ico` (256/128/64/48/32/16 px PNG-in-ICO) on Windows and `assets/icon.icns`

@@ -81,6 +81,41 @@
       </section>
 
       <section class="panel">
+        <!-- Native <details>, collapsed by default: Actions and Hub Metrics stay
+             on screen while the summary carries the live "(N active)" count and
+             still announces that a unit filter is narrowing the list. -->
+        <details class="org-filters" id="org-filters">
+          <summary class="org-filters-summary">
+            <h2 class="panel-title">Organisation filters</h2>
+            <span class="org-active-count" id="org-active-count" hidden></span>
+          </summary>
+          <div class="field-stack">
+            <label class="field">
+              <span>Faculty / School</span>
+              <select id="filter-faculty"></select>
+            </label>
+            <label class="field">
+              <span>Institute</span>
+              <select id="filter-institute"></select>
+            </label>
+            <label class="field">
+              <span>Lab / Unit</span>
+              <select id="filter-unit"></select>
+            </label>
+            <label class="field">
+              <span>Unit type</span>
+              <select id="filter-unit-type"></select>
+            </label>
+            <label class="field">
+              <span>Unit status</span>
+              <select id="filter-unit-status"></select>
+            </label>
+          </div>
+          <p class="hint" id="org-hint">Records are mapped to EPFL units from explicit metadata only; unmapped records stay listed and selectable.</p>
+        </details>
+      </section>
+
+      <section class="panel">
         <h2 class="panel-title">Actions</h2>
         <button type="button" id="run-harvest" class="btn btn-primary">
           Run Scraper (Live API)
@@ -99,7 +134,7 @@
         <div class="metric-grid">
           <div class="metric">
             <span class="metric-value" id="metric-records">0</span>
-            <span class="metric-label">Records</span>
+            <span class="metric-label">Records shown</span>
           </div>
           <div class="metric">
             <span class="metric-value" id="metric-labs">0</span>
@@ -133,7 +168,11 @@
           <span class="results-unit">records</span>
           <span class="results-window" id="window-label">Last 7 days</span>
         </div>
-        <div class="results-meta" id="results-meta">Local cache · no upstream calls on refresh</div>
+        <div class="results-meta-group"
+             title="Z = Zenodo-only, I = Infoscience-only, merged = both (in DB via exact DOI)">
+          <div class="results-meta" id="view-meta">View: 0 Z &middot; 0 I &middot; 0 merged</div>
+          <div class="results-meta" id="db-meta">DB: 0 (0 Z &middot; 0 I &middot; 0 merged) &middot; totals Z 0 / I 0</div>
+        </div>
       </div>
 
       <div class="filter-pills" id="filter-pills" role="tablist" aria-label="Resource type filters"></div>

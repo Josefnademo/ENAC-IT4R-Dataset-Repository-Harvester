@@ -210,6 +210,18 @@ def _request_page(
         return None, info
 
 
+def request_search_page(
+    session: requests.Session, params: Dict[str, Any], page: int
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """Fetch one ``/discover/search/objects`` page through the validated transport.
+
+    Public entry point for the other DSpace discover query of this application
+    (the OrgUnit registry in ``backend/orgunits.py``): same URL, same AWS WAF
+    CAPTCHA replay through curl, same 429/error reporting.
+    """
+    return _request_page(session, params, page)
+
+
 # ---------------------------------------------------------------------------
 # Metadata helpers
 # ---------------------------------------------------------------------------

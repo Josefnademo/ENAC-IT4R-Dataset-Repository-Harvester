@@ -45,7 +45,10 @@ HIDDEN_IMPORTS = [
 
 #: ``frontend/`` is served straight from the bundle by ``backend.server``;
 #: ``assets/`` backs ``GET /favicon.ico`` so the frozen build serves the same ICO
-#: Windows embeds in the executable.
+#: Windows embeds in the executable, and carries ``assets/seed/orgunits.json`` -
+#: the committed OrgUnit seed snapshot ``backend.config.ORGUNIT_SEED_PATH`` reads
+#: when no local ``data/orgunits.json`` override exists, so a freshly unpacked
+#: executable maps records offline out of the box.
 DATAS = [
     (str(ROOT / "frontend"), "frontend"),
     (str(ROOT / "assets"), "assets"),

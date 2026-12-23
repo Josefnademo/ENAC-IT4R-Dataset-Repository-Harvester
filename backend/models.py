@@ -510,3 +510,45 @@ def record_from_row(row: Dict[str, Any]) -> Dict[str, Any]:
         record.get("created_date") or record.get("publication_date", "")
     )
     return record
+
+
+# ---------------------------------------------------------------------------
+# Provenance partition
+# ---------------------------------------------------------------------------
+#: Buckets of the stored-row partition. Every row falls into exactly one of
+#: them, so ``stored_total == zenodo_only + infoscience_only + merged_both +
+#: other_or_unknown`` always holds.
+SOURCE_BUCKETS = (
+    "zenodo_only",
+    "infoscience_only",
+    "merged_both",
+    "other_or_unknown",
+)
+
+#: The only provenance tags this application trusts. A row carrying anything
+#: else - or nothing at all - is ``other_or_unknown``: it is never guessed
+#: into one of the two repositories.
+KNOWN_SOURCE_KEYS = ("zenodo", "infoscience")
+
+
+def source_bucket(record: Dict[str, Any]) -> str:
+    """Bucket one stored row, reading nothing but its ``source_keys``.
+
+    Mirrors ``sourceBucket()`` in ``frontend/app.js``: a tag that is not one of
+    the two repositories - or a ``source_keys`` value that is not a list of
+    them - makes the row ``other_or_unknown`` rather than guessing a side.
+    """
+    raw_keys = record.get("source_keys")
+    if not isinstance(raw_keys, list):
+        return "other_or_unknown"
+    if any(key not in KNOWN_SOURCE_KEYS for key in raw_keys):
+        return "other_or_unknown"
+    has_zenodo = "zenodo" in raw_keys
+    has_infoscience = "infoscience" in raw_keys
+    if has_zenodo and has_infoscience:
+        return "merged_both"
+    if has_zenodo:
+        return "zenodo_only"
+    if has_infoscience:
+        return "infoscience_only"
+    return "other_or_unknown"

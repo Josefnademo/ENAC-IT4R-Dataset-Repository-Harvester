@@ -15,6 +15,7 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
+from .audit import source_partition
 from .config import (
     APP_NAME,
     DB_PATH,
@@ -26,6 +27,7 @@ from .config import (
     TRACKED_FIELDS,
 )
 from .models import HarvestRecord, record_from_row, utc_now_iso
+from .orgunits import get_registry
 
 logger = logging.getLogger("enac_it4r.harvester")
 
@@ -516,25 +518,29 @@ class Storage:
     ) -> Dict[str, Any]:
         """Rewrite ``data/dataset_cache.json`` from the current SQLite snapshot."""
         items = self.load_records()
+        registry = get_registry()
+        if registry is not None:
+            # Derived unit annotation (match_method, match_status, orgunit_uuid,
+            # orgunit_matches): the stored rows keep their raw metadata, only the
+            # mirror and the API add the annotation.
+            items = registry.annotate(items)
         items.sort(
             key=lambda item: (item.get("window_date") or "", item.get("title") or ""),
             reverse=True,
         )
 
-        counts_by_source: Dict[str, int] = {}
         counts_by_class: Dict[str, int] = {}
         for item in items:
-            for key in item.get("source_keys") or []:
-                counts_by_source[key] = counts_by_source.get(key, 0) + 1
             resource_class = item.get("resource_class") or "other"
             counts_by_class[resource_class] = counts_by_class.get(resource_class, 0) + 1
+        partition = source_partition(items)
 
         payload = {
             "generated_at": utc_now_iso(),
             "schema_version": SCHEMA_VERSION,
             "app": APP_NAME,
             "record_count": len(items),
-            "counts_by_source": counts_by_source,
+            "source_partition": partition,
             "counts_by_resource_class": counts_by_class,
             "source_labels": SOURCE_LABELS,
             "last_run": run or self.last_run(),
@@ -554,7 +560,7 @@ class Storage:
         return {
             "path": str(self.mirror_path),
             "record_count": len(items),
-            "counts_by_source": counts_by_source,
+            "source_partition": partition,
         }
 
 

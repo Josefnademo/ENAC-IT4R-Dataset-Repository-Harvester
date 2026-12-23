@@ -145,6 +145,28 @@ CURL_BINARY = os.environ.get("HARVESTER_CURL", "curl")
 PLACEHOLDER_VALUE = "#PLACEHOLDER_PARENT_METADATA_VALUE#"
 
 # ---------------------------------------------------------------------------
+# Local EPFL organizational registry (Infoscience OrgUnit entities)
+# ---------------------------------------------------------------------------
+#: ``python run.py --orgunits`` reads every OrgUnit of the CRIS from the same
+#: discover endpoint, one page at a time: ``f.entityType=orgunit,equals``.
+ORGUNIT_PAGE_SIZE = 100
+#: Same CloudFront guard as a harvest: ~13 calls per two minutes is the ceiling.
+ORGUNIT_DELAY_SECONDS = INFOSCIENCE_DELAY_SECONDS
+ORGUNIT_FETCH_RETRIES = 3
+ORGUNIT_FETCH_RETRY_PAUSE = 15.0
+#: Versioned local snapshot of the registry (never written by a harvest).
+ORGUNIT_SNAPSHOT_PATH = Path(
+    os.environ.get("HARVESTER_ORGUNITS", DATA_DIR / "orgunits.json")
+)
+#: Committed seed copy of the same snapshot, read when the local override is
+#: absent so a fresh clone or an unpacked desktop build maps records offline
+#: without running ``--orgunits`` first. ``assets/`` is bundled as data by
+#: ``ENAC-IT4R-Harvester.spec``, so the seed travels inside the executable too;
+#: ``ORGUNIT_SNAPSHOT_PATH`` always wins over it and neither file is ever
+#: written by a harvest - only ``python run.py --orgunits`` writes the override.
+ORGUNIT_SEED_PATH = bundle_dir() / "assets" / "seed" / "orgunits.json"
+
+# ---------------------------------------------------------------------------
 # Resource type taxonomy
 # ---------------------------------------------------------------------------
 # ``query`` fragments are injected verbatim into the Lucene (Zenodo) and Solr

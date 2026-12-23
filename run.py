@@ -7,6 +7,9 @@ Usage
     python run.py --port 9000 --open                # custom port, open browser
     python run.py --harvest --days 7                # headless 7-day harvest
     python run.py --harvest --from 2026-01-01 --to 2026-03-31 --type software
+    python run.py --audit                           # record counters + overlap audit
+    python run.py --orgunits                        # refresh the OrgUnit registry snapshot
+    python run.py --orgunits --orgunits-from dump.json --orgunits-diff
 
 The packaged desktop build (``ENAC-IT4R-Harvester.exe`` /
 ``ENAC-IT4R-Harvester.app``) runs this file with no arguments at all: it opens
@@ -196,6 +199,33 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="run a headless harvest, print a summary and exit",
     )
+    parser.add_argument(
+        "--audit",
+        action="store_true",
+        help="print the stored-row partition and the repository overlap audit, then exit",
+    )
+    parser.add_argument(
+        "--orgunits",
+        action="store_true",
+        help="fetch the Infoscience OrgUnit registry, write data/orgunits.json and print the diff",
+    )
+    parser.add_argument(
+        "--orgunits-diff",
+        action="store_true",
+        help="same fetch, but only print the diff against the stored snapshot",
+    )
+    parser.add_argument(
+        "--orgunits-from",
+        dest="orgunits_from",
+        default=None,
+        help="read the OrgUnits from a local JSON dump instead of the live endpoint",
+    )
+    parser.add_argument(
+        "--orgunits-raw",
+        dest="orgunits_raw",
+        action="store_true",
+        help="embed the complete raw metadata of every unit in the snapshot",
+    )
     parser.add_argument("--from", dest="date_from", default=None, help="window start (YYYY-MM-DD)")
     parser.add_argument("--to", dest="date_to", default=None, help="window end (YYYY-MM-DD)")
     parser.add_argument(
@@ -254,11 +284,153 @@ def run_headless_harvest(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_audit() -> int:
+    """Print the stored-row partition and the Zenodo/Infoscience overlap audit."""
+    from backend.audit import overlap_report
+    from backend.storage import get_storage
+
+    report = overlap_report(get_storage().load_records())
+    partition = report["partition"]
+    print(f"Stored rows        : {partition['stored_total']}")
+    print(f"  Zenodo only      : {partition['zenodo_only']}")
+    print(f"  Infoscience only : {partition['infoscience_only']}")
+    print(f"  Merged (both)    : {partition['merged_both']}")
+    print(f"  Other / unknown  : {partition['other_or_unknown']}")
+    print(f"Zenodo total       : {partition['zenodo_total']}")
+    print(f"Infoscience total  : {partition['infoscience_total']}")
+    print("")
+    for name, detail in report["overlap"].items():
+        print(f"Overlap by {name:<20}: {detail['count']}")
+    print(f"Unverified candidates : {report['unverified_overlap_candidates']}")
+    for side, detail in report["exclusive"].items():
+        print("")
+        print(f"Only in {side}: {detail['count']} {detail['reasons']}")
+        for sample in detail["samples"]:
+            label = sample["doi"] or sample["canonical_id"]
+            print(f"  [{sample['reason']}] {label}  {sample['title'][:60]}")
+    return 0
+
+
+def print_orgunit_diff(report: dict) -> None:
+    """Print one :func:`backend.orgunits.diff_snapshots` report."""
+    print(
+        f"Diff against snapshot of {report['previous_generated_at']} "
+        f"({report['total_units']['before']} -> {report['total_units']['after']} units)"
+    )
+    for category in (
+        "added",
+        "removed",
+        "renamed",
+        "reparented",
+        "status_changed",
+        "metadata_modified",
+    ):
+        count = report["counts"][category]
+        print(f"  {category:<18}: {count}")
+        for sample in report["changes"][category]:
+            unit = sample.get("unit") or sample
+            label = unit.get("acronym") or unit.get("uuid")
+            if "before" in sample:
+                detail = " ".join(
+                    f"{field}: {sample['before'][field]!r} -> {sample['after'][field]!r}"
+                    for field in sample["before"]
+                )
+            else:
+                detail = f"{sample.get('unit_type')} active={sample.get('active')}"
+            print(f"    {label:<14} {detail}")
+
+
+def run_orgunits(args: argparse.Namespace) -> int:
+    """Build the local OrgUnit registry snapshot and report what changed."""
+    from backend.orgunits import (
+        build_snapshot,
+        diff_snapshots,
+        fetch_orgunit_objects,
+        load_orgunit_objects,
+        load_snapshot,
+        write_snapshot,
+    )
+
+    if args.orgunits_from:
+        objects = load_orgunit_objects(args.orgunits_from)
+        source = {"kind": "local dump", "path": str(args.orgunits_from)}
+        pages = None
+    else:
+        fetched = fetch_orgunit_objects()
+        objects = fetched["objects"]
+        source = {"kind": "live fetch"}
+        pages = fetched["pages"]
+
+    snapshot = build_snapshot(
+        objects, include_raw=args.orgunits_raw, pages=pages, source=source
+    )
+    counts = snapshot["counts"]
+    print(f"OrgUnits           : {snapshot['total_units']}")
+    print(
+        f"  active / inactive: {counts['active']['true']} / {counts['active']['false']}"
+        f" ({counts['active']['unknown']} without the flag)"
+    )
+    print(
+        "  by type          : "
+        + ", ".join(f"{name} {total}" for name, total in counts["by_type"].items())
+    )
+    print(
+        "  missing metadata : "
+        + ", ".join(
+            f"{field} {total}"
+            for field, total in counts["missing"].items()
+            if total
+        )
+    )
+    print(
+        f"  unresolved parent: {counts['unresolved_parents']}"
+        f" ({counts['roots']} units without a resolved parent)"
+    )
+
+    previous = load_snapshot()
+    if previous is None:
+        print("No previous snapshot on disk: nothing to diff.")
+    else:
+        print("")
+        print_orgunit_diff(diff_snapshots(previous, snapshot, samples=10))
+
+    if args.orgunits_diff:
+        print("")
+        print("--orgunits-diff: snapshot not written.")
+    else:
+        target = write_snapshot(snapshot)
+        print("")
+        print(f"Snapshot written   : {target} ({snapshot['total_units']} units)")
+    return 0
+
+
 def main(argv: list = None) -> int:
     """Program entry point."""
     args = build_parser().parse_args(argv)
+    stray = [
+        flag
+        for flag, used in (
+            ("--orgunits-from", args.orgunits_from),
+            ("--orgunits-raw", args.orgunits_raw),
+        )
+        if used
+    ]
+    if stray and not (args.orgunits or args.orgunits_diff):
+        print(
+            f"{' and '.join(stray)} only makes sense with --orgunits or --orgunits-diff:\n"
+            "    python run.py --orgunits --orgunits-from dump.json",
+            file=sys.stderr,
+        )
+        return 2
+
     logger = configure_logging()
     set_console_title()
+
+    if args.audit:
+        return run_audit()
+
+    if args.orgunits or args.orgunits_diff:
+        return run_orgunits(args)
 
     if importlib.util.find_spec("requests") is None:
         print(

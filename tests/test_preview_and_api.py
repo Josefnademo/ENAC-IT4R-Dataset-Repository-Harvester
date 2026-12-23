@@ -990,6 +990,36 @@ class ApiServerTests(unittest.TestCase):
         self.assertEqual(info["records"], 1)
         self.assertTrue(info["version"])
 
+    def test_data_carries_the_source_partition_of_the_whole_store(self) -> None:
+        """The UI's ``DB:`` line comes from here, so it must match SQLite."""
+        self.storage.upsert_records(
+            [
+                HarvestRecord(
+                    canonical_id="infoscience-20.500.14299/5",
+                    source="infoscience",
+                    source_keys=["infoscience"],
+                    title="Infoscience only",
+                ),
+                HarvestRecord(
+                    canonical_id="10.5281/zenodo.2",
+                    source="infoscience",
+                    source_keys=["infoscience", "zenodo"],
+                    title="Merged in both",
+                ),
+            ]
+        )
+        status, data = self._get("/api/data")
+        self.assertEqual(status, 200)
+        partition = data["partition"]
+        self.assertEqual(partition["stored_total"], data["count"])
+        self.assertEqual(data["count"], 3)
+        self.assertEqual(partition["zenodo_only"], 1)
+        self.assertEqual(partition["infoscience_only"], 1)
+        self.assertEqual(partition["merged_both"], 1)
+        self.assertEqual(partition["other_or_unknown"], 0)
+        self.assertEqual(partition["zenodo_total"], 2)
+        self.assertEqual(partition["infoscience_total"], 2)
+
     def test_unknown_endpoint_is_404(self) -> None:
         status, payload = self._get("/api/nope")
         self.assertEqual(status, 404)

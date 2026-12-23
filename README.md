@@ -25,16 +25,17 @@ within their published rate limits.
 run.py / tasks.py             CLI entry point (dashboard + single-instance handshake, headless harvest)
                               and task runner (run / test / check / harvest / build / clean)
 ENAC-IT4R-Harvester.spec      PyInstaller recipe for the desktop launcher (.exe / .app)
-assets/                       icon.ico (256…16 px, 48 px included) + icon.icns, embedded by the spec
+assets/                       icon.ico (256…16 px, 48 px included) + icon.icns, embedded by the spec;
+                              seed/orgunits.json = committed OrgUnit seed snapshot, bundled as data
 Makefile                      the same targets for shells that have make
 requirements.txt              requests only — requirements-build.txt: pyinstaller only (build-time)
 .github/workflows/build-desktop.yml   CI: QA gate, Windows/macOS zips, GitHub Release on v* tags
-backend/                      config.py, models.py, preview.py, harvester.py, storage.py, logger.py,
-                              server.py, scrapers/zenodo.py, scrapers/infoscience.py
+backend/                      config.py, models.py, audit.py, orgunits.py, preview.py, harvester.py,
+                              storage.py, logger.py, server.py, scrapers/zenodo.py, scrapers/infoscience.py
 frontend/                     index.html, styles.css, preview.js, app.js (no build step)
 tests/                        offline unittest suite (models, storage, launcher, preview, API, optional E2E)
 docs/                         TECHNICAL_ARCHITECTURE.md + recon/ (Phase 1 probe artefacts)
-data/                         harvester.db + dataset_cache.json (generated, git-ignored)
+data/                         harvester.db + dataset_cache.json + orgunits.json (generated, git-ignored)
 ```
 
 ---
@@ -51,11 +52,28 @@ python run.py --no-open       # never launch a browser
 python run.py --harvest --days 7                    # headless: --days N or --from/--to
 python run.py --harvest --days 365 --type dataset   # --type: dataset|software|model_workflow|other|all
 python run.py --harvest --from 2026-01-01 --to 2026-03-31 --type software
+python run.py --audit         # read-only: stored-row partition + Zenodo/Infoscience overlap
+python run.py --orgunits      # refresh data/orgunits.json (EPFL OrgUnit registry) and print its diff
+python run.py --orgunits --orgunits-from dump.json --orgunits-diff   # offline, report only
 ```
 
 The dashboard binds the first free port in `8080 … 8099` and prints the URL it uses. The
 first launch shows an empty state until a harvest is executed from the UI, and reloading the
 page never calls the upstream APIs.
+
+`--audit` prints the closed partition of the stored rows — `stored = Zenodo-only +
+Infoscience-only + merged + other/unknown`, plus the inclusive `Zenodo total` /
+`Infoscience total` — and the overlap audit: an identical DOI is the only proof that one
+record lives in both repositories, while a Zenodo concept/version DOI pair or a bare
+title+year collision is reported as an unverified candidate and never merged. The dashboard
+shows the same partition on two labelled lines: `View:` (the current filter) and `DB:` (the
+whole SQLite store); see `docs/TECHNICAL_ARCHITECTURE.md` §5.3.
+
+`--orgunits` rebuilds the local EPFL organisational registry from the Infoscience OrgUnit discover
+endpoint into `data/orgunits.json` and prints the diff against the stored snapshot;
+`--orgunits-from <dump.json>` reads a local dump offline, `--orgunits-diff` reports only, and the
+committed `assets/seed/orgunits.json` answers when `data/orgunits.json` is absent (offline default).
+The **Organisation filters** block is a collapsed `<details>`; see `docs/TECHNICAL_ARCHITECTURE.md` §5.4.
 
 | Command | Equivalent | Action |
 |---|---|---|
@@ -63,6 +81,8 @@ page never calls the upstream APIs.
 | `make test` | `python tasks.py test` | Full regression suite (`python -m unittest discover -s tests -v`) |
 | `make check` | `python tasks.py check` | `compileall`, `node --check` on both frontend scripts, then the tests |
 | `make harvest` | `python tasks.py harvest` | Seven-day dataset harvest, headless |
+| `make audit` | `python tasks.py audit` | Read-only partition + Zenodo/Infoscience overlap audit |
+| `make orgunits` | `python tasks.py orgunits` | Refresh `data/orgunits.json` (EPFL OrgUnit registry) and print the diff |
 | `make build` | `python tasks.py build` | Package `dist/ENAC-IT4R-Harvester-<os>.zip` (`--seed-data` ships `data/`) |
 | `make clean` | `python tasks.py clean` | Remove `__pycache__/` and stray `.pyc` files |
 
@@ -77,6 +97,7 @@ The suite runs offline with no third-party runner; `python tasks.py check` adds 
 | `tests/test_harvester.py` | Funding de-duplication, the shared `Retry-After` reader, unbounded pagination, automatic date splitting above 10 000 hits, 429 retry/back-off, `last_run.id` parity with `harvest_runs` |
 | `tests/test_preview_and_api.py` | SSRF allow-list, `PREVIEW_REGISTRY`, the shared byte parsers (CSV/XLSX/notebook/GeoJSON/text/TIFF), in-memory ZIP and TAR inspection, the 1 MB partial TAR listing, `_fetch_bytes` salvage + deadline, TIFF decoding, GeoJSON sampling and stream recovery, EPSG:2056/21781/3857/27700 → WGS84 reprojection with the unknown-CRS guard, and live `create_server(port=0)` round-trips for every endpoint plus `/favicon.ico` |
 | `tests/test_e2e_playwright.py` | Optional Chromium walkthrough of cards, search and the preview modal; auto-skipped unless `playwright` is installed (`pip install playwright`, then `playwright install chromium`) |
+| `tests/test_orgunits.py` | The OrgUnit registry: snapshot parsing, tree resolution and diff, the strict matching pipeline with `match_status`, override → bundled-seed precedence, `/api/data` + `/api/harvest` + mirror annotation, and the offline `tests/orgfilter_harness.js` run in node |
 
 ---
 
@@ -91,8 +112,8 @@ close this window to stop`, and closing it stops the server; on Windows it is ti
 `ENAC-IT4R Dataset Harvester`.
 
 - **Single instance** — the server writes `data/instance.json` (`{"pid","port","url"}`) once bound and removes it on shutdown; a second double-click probes `/api/status` (only a JSON body carrying this app's name counts) and re-opens the running dashboard (`ENAC-IT4R Harvester is already running at … — opened in browser.`), else the launcher probes ports 8080‑8099. `--no-open` keeps the browser closed, `--port` forces a port.
-- **Data location** — a `data/` folder next to the executable wins (*portable mode*, nothing in the user profile); otherwise `%USERPROFILE%\.enac-it4r-harvester\data` (Windows) or `~/.enac-it4r-harvester/data` (macOS, always inside an `.app`). `HARVESTER_DB` / `HARVESTER_JSON_MIRROR` still override the exact paths. `python tasks.py build --seed-data` copies `data/` next to the Windows executable for an offline demo (ignored on macOS).
-- **Build** — `pip install -r requirements-build.txt` (pyinstaller, build-time only) then `python tasks.py build` → `pyinstaller --clean --noconfirm ENAC-IT4R-Harvester.spec`, producing `dist/ENAC-IT4R-Harvester.exe` / `.app` and the zip. The spec bundles `frontend/` + `assets/` as data, lists the dynamically imported stdlib modules, keeps `console=True`, and embeds committed artwork — `assets/icon.ico` (256/128/64/48/32/16 px PNG-in-ICO) and `assets/icon.icns` (`ic08` + `ic07`) — so no Pillow or ImageMagick step is needed. The tab reuses the badge as an inline SVG favicon plus `GET /favicon.ico`, answered with `assets/icon.ico`.
+- **Data location** — a `data/` folder next to the executable wins (*portable mode*, nothing in the user profile); otherwise `%USERPROFILE%\.enac-it4r-harvester\data` (Windows) or `~/.enac-it4r-harvester/data` (macOS, always inside an `.app`). `HARVESTER_DB` / `HARVESTER_JSON_MIRROR` still override the exact paths, and the OrgUnit registry falls back to the seed snapshot bundled inside the executable (`assets/seed/orgunits.json`) until a `data/orgunits.json` override exists. `python tasks.py build --seed-data` copies `data/` next to the Windows executable for an offline demo (ignored on macOS).
+- **Build** — `pip install -r requirements-build.txt` (pyinstaller, build-time only) then `python tasks.py build` → `pyinstaller --clean --noconfirm ENAC-IT4R-Harvester.spec`, producing `dist/ENAC-IT4R-Harvester.exe` / `.app` and the zip. The spec bundles `frontend/` + `assets/` as data (including the OrgUnit seed snapshot `assets/seed/orgunits.json`), lists the dynamically imported stdlib modules, keeps `console=True`, and embeds committed artwork — `assets/icon.ico` (256/128/64/48/32/16 px PNG-in-ICO) and `assets/icon.icns` (`ic08` + `ic07`) — so no Pillow or ImageMagick step is needed. The tab reuses the badge as an inline SVG favicon plus `GET /favicon.ico`, answered with `assets/icon.ico`.
 - **CI** — `.github/workflows/build-desktop.yml` runs `python tasks.py check` then the build on `windows-2025` and `macos-26` for `workflow_dispatch` and every `v*` tag; each job uploads its zip as an artefact kept 30 days and tagged runs attach both zips to the GitHub Release through `softprops/action-gh-release@v2`.
 
 ---
@@ -101,10 +122,10 @@ close this window to stop`, and closing it stops the server; on Windows it is ti
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/data` | Snapshot from SQLite: `items`, `last_run`, `runs`, `filters`, `default_filter`, `preview_extensions` |
+| `GET /api/data` | Snapshot from SQLite: `items` (plus the derived `match_method` / `match_status` / `orgunit_uuid` / `orgunit_matches` of each row when a registry snapshot exists), `count`, `partition` (closed provenance partition of the whole store), `orgunits` (registry summary: `generated_at`, `units`, `source`, `counts` — `null` without a snapshot), `last_run`, `runs`, `filters`, `default_filter`, `preview_extensions` |
 | `GET /api/preview?url=<encoded_file_url>&name=<filename>[&inner=<path_inside_zip>]` | Bounded preview of one file or one member (400 outside `zenodo.org` / `infoscience.epfl.ch`, 404 unknown member, 413 over the in-memory budget, 502 repository unreachable) |
 | `GET /api/record-files?id=<canonical_id>` | Rebuilds and caches the file inventory of a record stored without preview `entries` (404 non-Zenodo record, 502 Zenodo unreachable) |
-| `GET /api/harvest?from=YYYY-MM-DD&to=YYYY-MM-DD&type=dataset` | One live harvest (409 when one is already running, 400 on bad input) |
+| `GET /api/harvest?from=YYYY-MM-DD&to=YYYY-MM-DD&type=dataset` | One live harvest (409 when one is already running, 400 on bad input): the refreshed `items` come back annotated (`match_method` / `match_status` / `orgunit_uuid` / `orgunit_matches`) together with `orgunits` — the same registry summary `/api/data` serves — plus `partition`, `run`, `counts`, `sources` and `mirror`, so the dashboard keeps its OrgUnit state without a reload |
 | `GET /api/logs?since=<cursor>` | Incremental console entries plus the new cursor |
 | `GET /api/status` | Version, record count, last run, database and mirror paths |
 | `GET /api/filters` | Resource taxonomy plus `preview_extensions` (the sorted `PREVIEW_REGISTRY` keys) |
@@ -142,6 +163,7 @@ hard byte budget per format, declared once in `PREVIEW_REGISTRY` (`extension or 
 |---|---|---|
 | SQLite | `data/harvester.db` | System of record: one row per canonical id with `first_seen` / `last_seen` / `sync_status`; `harvest_runs` keeps the newest 25 executions and coalesces repeated zero-change runs |
 | JSON mirror | `data/dataset_cache.json` | Human-readable snapshot of the last harvest (atomic replace) |
+| OrgUnit registry | `data/orgunits.json` | Versioned snapshot of the Infoscience OrgUnit entities (`python run.py --orgunits`); never written by a harvest, only read to map records onto EPFL units — a committed copy in `assets/seed/orgunits.json` answers whenever this local override is absent |
 
 `HARVESTER_DB` / `HARVESTER_JSON_MIRROR` override both paths and `data/` is git-ignored, so deleting it resets the app without touching configuration. The numbers below are enforced in `backend/config.py`; `docs/TECHNICAL_ARCHITECTURE.md` (§6, §7) explains each one.
 
