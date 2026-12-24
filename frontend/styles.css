@@ -13,6 +13,9 @@
   --surface: #ffffff;
   --border: #e2e8f0;
   --border-strong: #cbd5e1;
+  /* Dotted underline of a tooltipped word: one step darker than the border so
+     the cue still reads on a white panel (--border-strong alone washed out). */
+  --tip-line: #94a3b8;
   --blue: #0284c7;
   --blue-soft: #e0f2fe;
   --gray-soft: #f1f5f9;
@@ -111,6 +114,148 @@ body {
   gap: 0.55rem;
   font-size: 0.82rem;
   color: var(--ink-soft);
+}
+
+/* One compact `?` button: opens the read-only tooltip glossary panel. */
+.glossary-toggle {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  font-family: inherit;
+  font-size: 0.82rem;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--ink-soft);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.glossary-toggle:hover {
+  color: var(--epfl-red);
+  border-color: var(--epfl-red);
+}
+
+.glossary-toggle:focus-visible {
+  outline: 2px solid var(--epfl-red);
+  outline-offset: 2px;
+}
+
+/* Carries a tooltip for a control the browser refuses to hover when disabled
+   (`#run-harvest` while a harvest runs): the wrapper is hoverable, the button
+   inside is not. */
+.tip-wrap {
+  display: block;
+}
+
+/* ----------------------------------------------------------- tooltip layer */
+/* ONE floating box for the whole dashboard. Every element carrying
+   `data-tooltip` opens it (frontend/glossary.js); no element carries a native
+   `title`, so two tooltips can never stack. z-index 90 clears the glossary
+   panel (70) and the preview overlay (60). */
+#ui-tooltip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 90;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 0.4rem 0.6rem;
+  font-family: var(--font);
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: #f8fafc;
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 8px;
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.28);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+#ui-tooltip[hidden] {
+  display: none;
+}
+
+#ui-tooltip.is-visible {
+  opacity: 1;
+}
+
+/* Pointer toward the trigger; it flips when the box opens below it. */
+#ui-tooltip::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -4px;
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  background: rgba(15, 23, 42, 0.94);
+  border-right: 1px solid rgba(148, 163, 184, 0.28);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.28);
+  transform: rotate(45deg);
+}
+
+#ui-tooltip[data-placement="below"]::after {
+  top: -4px;
+  bottom: auto;
+  border-right: 0;
+  border-bottom: 0;
+  border-left: 1px solid rgba(148, 163, 184, 0.28);
+  border-top: 1px solid rgba(148, 163, 184, 0.28);
+}
+
+/* Discoverability cue 1: a dotted underline marks the words that explain
+   themselves on hover. Table cells stay clean (they only reveal truncation). */
+.tip-mark,
+.meta-chip[data-tooltip],
+.meta-pill[data-tooltip],
+.metric[data-tooltip] .metric-label,
+.field[data-tooltip] > span,
+.toggle[data-tooltip] > span,
+.panel-title[data-tooltip],
+.badge[data-tooltip],
+.preview-badge[data-tooltip],
+.preview-pill[data-tooltip],
+.preset[data-tooltip],
+.card-id[data-tooltip],
+.preview-table th[data-tooltip],
+.preview-check[data-tooltip],
+.preview-check[data-tooltip] > span,
+.preview-inner-path[data-tooltip],
+.detail-indexed[data-tooltip] {
+  text-decoration: underline dotted var(--tip-line);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+/* Discoverability cue 2: a 14px "i" glyph, only where the value is arithmetic
+   or a cap (the chips, the incl-merged note, the Capped pill). */
+.tip-mark::after {
+  content: "i";
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  margin-left: 0.3rem;
+  font-size: 9px;
+  font-style: normal;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--ink-muted);
+  background: var(--gray-soft);
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  vertical-align: middle;
+}
+
+.tip-mark:hover::after {
+  color: var(--epfl-red);
+  background: var(--red-soft);
+  border-color: var(--epfl-red);
 }
 
 .version-pill {
@@ -1276,6 +1421,195 @@ input[type="date"]:focus,
   }
 }
 
+/* --------------------------------------------------------- tooltip glossary */
+/* Read-only panel rendered from UI_GLOSSARY (frontend/glossary.js): the same
+   entries every element tooltip comes from. Fixed under the header so it never
+   pushes the layout and never clips off-screen; the head and the search row
+   stay pinned while the body scrolls. */
+.glossary-panel {
+  position: fixed;
+  top: calc(var(--header-height) + 0.5rem);
+  right: 2rem;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  width: min(620px, calc(100vw - 2rem));
+  max-height: min(78vh, 720px);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-top: 4px solid var(--epfl-red);
+  border-radius: var(--radius);
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.18);
+  overflow: hidden;
+}
+
+.glossary-panel[hidden] {
+  display: none;
+}
+
+.glossary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.7rem 1.1rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.glossary-head h2 {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 700;
+}
+
+.glossary-close {
+  border: 0;
+  background: transparent;
+  color: var(--ink-muted);
+  font-family: inherit;
+  font-size: 1.2rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0.1rem 0.3rem;
+  border-radius: 6px;
+}
+
+.glossary-close:hover {
+  color: var(--epfl-red);
+}
+
+.glossary-close:focus-visible {
+  outline: 2px solid var(--epfl-red);
+  outline-offset: 1px;
+}
+
+/* Search row: pinned above the scrolling list, count on the right. */
+.glossary-search-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.55rem 1.1rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.glossary-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0.34rem 0.6rem;
+  font-family: inherit;
+  font-size: 0.8rem;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+}
+
+.glossary-search:focus-visible {
+  outline: 2px solid var(--epfl-red);
+  outline-offset: 1px;
+}
+
+.glossary-count {
+  flex: 0 0 auto;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.glossary-body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0;
+}
+
+.glossary-section + .glossary-section {
+  border-top: 1px solid var(--border);
+}
+
+/* Section headers stick to the top of the scrolling body, tinted, with the
+   red rule of the panel repeated on the left. */
+.glossary-section-title {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0.45rem 1.1rem 0.45rem 0.95rem;
+  font-size: 0.7rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-soft);
+  background: var(--gray-soft);
+  border-left: 3px solid var(--epfl-red);
+}
+
+.glossary-section-count {
+  margin-left: auto;
+  padding: 0.05rem 0.45rem;
+  font-size: 0.65rem;
+  font-weight: 700;
+  letter-spacing: 0;
+  color: var(--ink-muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
+
+.glossary-section dl {
+  margin: 0;
+}
+
+/* One term per row: term left, prose right, hairline between rows. */
+.glossary-entry {
+  display: grid;
+  grid-template-columns: minmax(140px, 34%) minmax(0, 1fr);
+  gap: 0 0.9rem;
+  padding: 0.42rem 1.1rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.glossary-entry:last-child {
+  border-bottom: 0;
+}
+
+.glossary-entry:hover {
+  background: var(--bg);
+}
+
+.glossary-entry dt {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.glossary-entry dd {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  color: var(--ink-soft);
+}
+
+.glossary-empty {
+  margin: 1.2rem 1.1rem;
+  font-size: 0.8rem;
+  color: var(--ink-muted);
+}
+
+
+@media (max-width: 640px) {
+  .glossary-panel {
+    right: 0.5rem;
+    left: 0.5rem;
+    width: auto;
+  }
+}
+
 /* ----------------------------------------------------- preview overlay */
 body.preview-open {
   overflow: hidden;
@@ -1704,10 +2038,15 @@ body.preview-open {
   border-radius: 999px;
 }
 
-/* Above the label cap the checkbox is disabled and its tooltip says why. */
+/* Above the label cap the checkbox is disabled and its tooltip says why. The
+   input drops its own hit-testing so the whole label stays hoverable. */
 .preview-structure-overlay .preview-check.is-disabled {
   color: rgba(226, 232, 240, 0.55);
   cursor: not-allowed;
+}
+
+.preview-structure-overlay .preview-check.is-disabled input {
+  pointer-events: none;
 }
 
 /* The Capped pill is a read-only badge: its tooltip carries the exact counts,
@@ -1725,9 +2064,12 @@ body.preview-open {
   right: 0.6rem;
   bottom: 0.5rem;
   margin: 0;
+  padding: 0.22rem 0.5rem;
   font-size: 0.68rem;
   line-height: 1.35;
-  color: rgba(226, 232, 240, 0.78);
+  color: #e2e8f0;
+  background: rgba(15, 23, 42, 0.72);
+  border-radius: 6px;
   pointer-events: none;
 }
 

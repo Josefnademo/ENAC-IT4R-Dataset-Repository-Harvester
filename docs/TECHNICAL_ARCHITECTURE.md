@@ -76,8 +76,44 @@ through `escapeHtml()` first.
 | Hub Metrics | Records in view, distinct labs/units, new/updated counts of the last run, one-line run summary. |
 | Scraper Live Console | Log ring buffer streamed by `/api/logs?since=cursor` (1.5 s while harvesting, 10 s idle, paused while hidden; 400-line DOM cap, auto-scroll only at the bottom). |
 
+**Tooltip glossary.** Every metric, count, timestamp, filter, toggle, button, badge, card field
+and preview/3D viewer control carries a tooltip, and all of that prose lives in ONE file:
+`frontend/glossary.js` (`UI_GLOSSARY`, grouped as `metrics`, `filters`, `actions`, `badges`,
+`columns` and `viewer`, 50 entries in all; each is `{label, tip}`, ASCII, one glance: 95
+characters max, 150 for the six entries that must spell out live counts). One tooltip per
+element, and it is the layer's own popover, never a native `title` bubble: a single fixed
+`#ui-tooltip` box — created on demand by `uiTooltipBox()` and appended to `<body>` — carries
+`role="tooltip"`, is styled in `styles.css` (`z-index` 90, `max-width` 320 px, arrow,
+`data-placement="below"` flip) and is driven entirely by
+the `data-tooltip` attribute — the delegated `mouseover`/`mouseout`/`focusin`/`focusout`/
+`mousedown`/`keydown`/`scroll`/`resize` listeners of `uiTooltipInit()` open it 180 ms after a
+hover (instantly on keyboard focus), keep it 8 px inside the viewport, cap it at 400 characters
+and close it on Escape, on click or on leaving the element. The dotted underline — `.tip-mark`
+plus the `[data-tooltip]` rules for the chips, the presets, the card identifier, the profile
+headers and the viewer checkboxes — is the discoverability cue. How the text gets there:
+`index.html` points at a key with
+`data-tip="section.key"` and `applyUiGlossary()` copies it into `data-tooltip` at startup (and
+uses the same pass to drop any leftover `title`); `app.js` and `preview.js` build their markup
+through `uiTooltipAttr(uiTip("section.key"))`, so a generated control and a static one end up
+with the very same attribute. `#run-harvest` sits inside `.tip-wrap` so its hint still opens
+while the button is disabled. Only four tips are functions, because they interpolate live
+values: `viewer.canvas2d`, `viewer.canvasLabelsOn`/`canvasLabelsOff` (the 2D Canvas caps,
+declared once in `preview.js` and read through `uiCanvasCaps()`) and `metrics.totalsNote` (the
+per-source arithmetic of the `Database` line). A single compact `?` button in the header
+(`#glossary-toggle`) toggles `#glossary-panel`, a read-only fixed panel with a pinned search row
+(`#glossary-search`, live `#glossary-count`) rendered from exactly those entries by
+`uiGlossaryPanelView(query)` — the search matches label and prose, drops the sections it empties
+and says so when nothing matches; opening the panel lands the caret in `#glossary-search`, Esc
+clears the search first and closes on a second press, the `×` button or a click outside closes
+it, and there is no routing, no second page and no second copy of the prose.
+`tests/glossary_harness.js` fails when a key, a `data-tip` attribute or a
+`uiTip()` call does not resolve, when a retired entry is still named by a `tipKey` property, an
+object mapping or a bare key literal, when a stray `title` appears next to a `data-tooltip`, when
+an entry is empty, non-ASCII or over its ceiling, when the panel and the glossary disagree, or
+when the popover loses its delay, its clamping, its flip or its dismiss paths.
+
 The results column holds a summary bar (`N records`, window, the `View` / `Database` source
-counters of §5.3, the snapshot time as a muted pill on the `Database` line), the
+counters of §5.3, the payload `generated_at` time as a muted pill on the `Database` line), the
 resource-type filter pills with
 live counts and the card list: title → Authors / PI
 / Labs / Parent units / Funding → abstract → detail grid (Date, Access & licence, Files,
@@ -131,8 +167,9 @@ use `display: contents`, so a revealed tail joins the parent flow with no layout
 Lists join with `" · "`, so adjacent `Lastname, Firstname` authors never blur together.
 
 Tags stay **buttons**: an affiliation, organisation, grant or keyword is a
-`<button class="… is-filterable">` whose `data-filter-tag`/`title` carry the full text and whose click
-copies it into `#search-input`. No expand control is nested in a tag and nothing is ellipsised
+`<button class="… is-filterable">` whose `data-filter-tag` and `data-tooltip` both carry the full
+(untruncated) text, so a CSS-clamped badge still reveals all of it; the click copies it into
+`#search-input`. No expand control is nested in a tag and nothing is ellipsised
 (`max-width: 100%`, `white-space: normal`, `word-break: break-word`, `overflow-wrap: anywhere`), so a
 long institution name keeps its last letters: a normal `[institution] [IIE] [ENAC] [EPFL]` header
 renders with no pill, ten affiliations collapse behind one `+ N more`, and a 150-author record still
@@ -287,7 +324,7 @@ Rewritten after every harvest through a temp file plus `os.replace`. Top-level k
 
 `source_partition()` replaces the mirror's former `counts_by_source` map: it holds the same inclusive per-source counts, but the closed relation above keeps every total reconcilable (`zenodo_total + infoscience_total = stored_total + merged_both − other_or_unknown`). It is published twice from the same function: as `source_partition` in the JSON mirror and as `partition` in the `/api/data` payload. `frontend/app.js` keeps the identical rule in `sourceBucket()`/`partitionOf()`, so the browser can count a filtered view offline and still agree with the server on the whole store.
 
-The dashboard shows the two scopes in `.results-meta-group` as two lines of labelled chips (`partitionChips()` / `totalsNote()` in `frontend/app.js`): every source is a colored dot plus its own name — `Zenodo` (blue), `Infoscience` (EPFL red), `Merged` (neutral) and `Unknown` only when `other_or_unknown > 0` — never a single-letter abbreviation, and the partition stays closed at all times (`z + i + merged + unknown = stored`). The first line, `View`, counts what the active filters and the window keep (the view total is already `#result-count`, so it is not repeated); the second, `Database`, counts every row SQLite holds from the `/api/data` `partition` field: `Database <stored> stored · Zenodo <z> · Infoscience <i> · Merged <merged> · <zenodo_total> Zenodo, <infoscience_total> Infoscience incl. merged`, so the live store reads `Database 770 stored · Zenodo 254 · Infoscience 318 · Merged 198 · 452 Zenodo, 516 Infoscience incl. merged`. The per-source totals are inclusive and a `title` on them spells the arithmetic out ("Per-source totals count a merged row in both repositories: 254 Zenodo-only + 318 Infoscience-only + 198 merged = 770 stored"). `.meta-pill` carries the mirror/payload `generated_at` printed in UTC by `formatTimestamp()` and dropped when it is missing; the rule that sets it off is painted on the pill's own left edge (`.meta-pill::before`) while `.meta-divider` is `display: none`, so the pair can never be split by a wrap. Layout: `.results-bar` is a two-row grid (`minmax(0, 1fr) auto`) — `#db-meta` spans both columns under a `border-top` — and `.results-meta-group` is `display: contents`, so its two lines are grid items instead of one narrow right-aligned block; the pill owns the `margin-left: auto` that pins it to the right edge, and below a 1280px viewport the bar stacks into one column, where the window pill never wraps and the bar keeps its height whatever window is selected.
+The dashboard shows the two scopes in `.results-meta-group` as two lines of labelled chips (`partitionChips()` / `totalsNote()` in `frontend/app.js`): every source is a colored dot plus its own name — `Zenodo` (blue), `Infoscience` (EPFL red), `Merged` (neutral) and `Unknown` only when `other_or_unknown > 0` — never a single-letter abbreviation, and the partition stays closed at all times (`z + i + merged + unknown = stored`). The first line, `View`, counts what the active filters and the window keep (the view total is already `#result-count`, so it is not repeated); the second, `Database`, counts every row SQLite holds from the `/api/data` `partition` field: `Database <stored> stored · Zenodo <z> · Infoscience <i> · Merged <merged> · <zenodo_total> Zenodo, <infoscience_total> Infoscience incl. merged`, so the live store reads `Database 770 stored · Zenodo 254 · Infoscience 318 · Merged 198 · 452 Zenodo, 516 Infoscience incl. merged`. The per-source totals are inclusive and the dotted `data-tooltip` on that note (`metrics.totalsNote`, a function entry fed the live arithmetic by `totalsNote()`) spells the math out: "Merged rows count in both sources: 254 Zenodo-only + 318 Infoscience-only + 198 merged = 770 stored." `.meta-pill` carries the mirror/payload `generated_at` printed in UTC by `formatTimestamp()` and dropped when it is missing; the rule that sets it off is painted on the pill's own left edge (`.meta-pill::before`) while `.meta-divider` is `display: none`, so the pair can never be split by a wrap. Layout: `.results-bar` is a two-row grid (`minmax(0, 1fr) auto`) — `#db-meta` spans both columns under a `border-top` — and `.results-meta-group` is `display: contents`, so its two lines are grid items instead of one narrow right-aligned block; the pill owns the `margin-left: auto` that pins it to the right edge, and below a 1280px viewport the bar stacks into one column, where the window pill never wraps and the bar keeps its height whatever window is selected.
 
 `overlap_report(records, samples=2)` answers "how many stored rows exist in both repositories?" without merging anything:
 
@@ -472,7 +509,8 @@ resets the view and chart state so a new file never inherits the previous chart 
 `renderPreviewPayload()` dispatches on `kind`:
 
 * **table** — `renderPreviewTable()` builds one `<table>` with sticky headers, a sticky row-number
-  column, a `title` on every cell and a DOM row filter; the banner reports truncation, the worksheet
+  column, a `data-tooltip` with the full value on every cell and a DOM row filter; the banner
+  reports truncation, the worksheet
   name and a headerless payload. The `Table | Profile | Chart | Map` pills re-render from the cached
   payload: **Profile** infers a per-column type with non-empty/missing counts and `min · mean · max`
   or the unique count; **Chart** adds X/Y selects and a `Line | Scatter` picker (Line only when X is
@@ -555,7 +593,8 @@ resets the view and chart state so a new file never inherits the previous chart 
   draws element symbols (up to `PREVIEW_CANVAS_LABEL_MAX_ATOMS = 1000`, disabled with an explanatory
   tooltip above that) and **Reset view** restores the fit. Limits are never prose on the canvas: they
   live in the `2D Canvas` pill tooltip, the **Labels** label tooltip and a compact **Capped** pill
-  whose tooltip carries the exact counts (`Showing the first 2500 of N atoms`). It has none of WebGL's
+  (dotted `.tip-mark`) whose tooltip carries the exact counts (`Showing the first 2500 of N atoms`),
+  all three painted by the same `#ui-tooltip` popover as the rest of the dashboard. It has none of WebGL's
   shading, surfaces or ribbons, and `watchPreviewWebglLoss()` moves a live 3D view to Canvas
   mid-session when the rendered canvas reports `webglcontextlost`. The **Ball & Stick / Spacefill /
   Line** selector restyles
@@ -636,8 +675,9 @@ pending request survives a close, a backdrop click or `Escape`.
 | `backend/preview.py` | Everything in §8: SSRF validation, byte parsers, GeoJSON/CRS transforms, remote ZIP/TAR inspection, TIFF, payload assembly |
 | `backend/logger.py` | `RingBufferHandler` (800 entries) and the log snapshot served by `/api/logs` |
 | `backend/server.py` | `ThreadingHTTPServer` + JSON handler: every `/api/*` route, `/favicon.ico`, static `frontend/` and `assets/` (`Cache-Control: no-store`), error mapping (`PreviewError` → its status, `HarvestBusyError` → 409) |
-| `frontend/{index.html,styles.css}` | Static shell (sidebar, the collapsed `<details id="org-filters">` Organisation block, results, preview-modal markup, inline SVG favicon) and the EPFL theme, cards, badges (`.badge-unit`), sticky sidebar, modal, chart/map/3D containers |
-| `frontend/preview.js` | The entire overlay (§8): loaders, renderers, cache, teardown |
+| `frontend/{index.html,styles.css}` | Static shell (sidebar, the collapsed `<details id="org-filters">` Organisation block, results, preview-modal markup, inline SVG favicon, the header `?` button and `#glossary-panel`) and the EPFL theme, cards, badges (`.badge-unit`), sticky sidebar, modal, glossary panel, chart/map/3D containers |
+| `frontend/glossary.js` | The ONE tooltip glossary of §3: `UI_GLOSSARY` + `UI_GLOSSARY_SECTIONS`, `uiTip()`/`uiLabel()`/`uiGlossaryEntries()`/`uiTooltipAttr()`, `applyUiGlossary()` (`data-tip` → `data-tooltip`), the popover (`uiTooltipBox`/`Show`/`Hide`/`Place`/`Init`, one `#ui-tooltip` box) and the read-only `?` panel (`uiGlossaryMatches`/`uiGlossaryPanelView`/`uiGlossaryPanelHtml`); loaded before `preview.js` and `app.js` |
+| `frontend/preview.js` | The entire overlay (§8): loaders, renderers, cache, teardown; every overlay control reads its tooltip from `uiTip()` |
 | `frontend/app.js` | Data fetching, filtering/sorting, exports, console polling, Hub Metrics, `sourceBucket()`/`partitionOf()` and the two-scope `View`/`Database` chip counters (`partitionChips()`, `totalsNote()`), the organisational filters (`ORG_DIMENSIONS`, `passesOrgFilters()`, `renderOrgFilters()`, `renderOrgActiveCount()`, `External / Unmapped` options), `orgunitMatchParts()` in `_search`, `renderUnitBadges()` / `unitBadgeLabels()`, `applyPayload()` keeping the registry when a payload omits `orgunits`, card rendering, collapsible helpers |
 
 ---
@@ -645,18 +685,19 @@ pending request survives a close, a backdrop click or `Escape`.
 ## 10. Regression suite
 
 `python -m unittest discover -s tests -v` (offline, stdlib only). `python tasks.py check` runs
-`compileall` over `backend/`, `tests/` and `tasks.py`, `node --check` on `frontend/app.js` and
-`frontend/preview.js`, then the suite; `tests/test_e2e_playwright.py` self-skips unless `playwright`
-is importable.
+`compileall` over `backend/`, `tests/` and `tasks.py`, `node --check` on `frontend/glossary.js`,
+`frontend/preview.js` and `frontend/app.js`, then the suite; `tests/test_e2e_playwright.py`
+self-skips unless `playwright` is importable.
 
 | Module | Covers |
 |---|---|
 | `tests/test_models_and_storage.py` | Model and storage helpers, delta detection, superset DOI merge, mirror rewrites, run retention, plus the desktop packaging and release contracts (frozen paths, port fallback, single-instance handshake, committed icons, spec wiring, workflow labels, artefact retention, no lint suppressions). |
 | `tests/test_harvester.py` | Funding de-duplication, the shared `Retry-After` reader, unbounded pagination, date splitting above 10 000 hits, 429 retry/back-off and `last_run.id` parity. |
-| `tests/test_preview_and_api.py` | The SSRF allow-list, `PREVIEW_REGISTRY`, every byte parser, ZIP/TAR, TIFF and GeoJSON inspection, the projected-CRS reprojection guard, live `create_server(port=0)` round-trips for every endpoint plus `/favicon.ico`, and the offline `tests/preview_structure_harness.js` (3Dmol and Leaflet mounting in a `vm` sandbox, the `.xyz`/`.pdb`/`.cif` coordinate parsers, the WebGL probe and the 2D Canvas fallback including a mid-session `webglcontextlost`, a per-file 3Dmol render failure that stays per-file, the 2500-atom/7500-bond caps with their timings, and the tooltip-only limits; skipped without `node`). |
+| `tests/test_preview_and_api.py` | The SSRF allow-list, `PREVIEW_REGISTRY`, every byte parser, ZIP/TAR, TIFF and GeoJSON inspection, the projected-CRS reprojection guard, live `create_server(port=0)` round-trips for every endpoint plus `/favicon.ico`, and the offline `tests/preview_structure_harness.js` (3Dmol and Leaflet mounting in a `vm` sandbox, the `.xyz`/`.pdb`/`.cif` coordinate parsers, the WebGL probe and the 2D Canvas fallback including a mid-session `webglcontextlost`, a per-file 3Dmol render failure that stays per-file, the 2500-atom/7500-bond caps with their timings, the tooltip-only limits and the well-formed `data-tooltip` attributes of the profile, chart-control and ZIP markup; skipped without `node`). |
 | `tests/test_source_counters.py` | The closed provenance partition, the overlap audit, the mirror's `source_partition`, `run.py --audit` output and the offline `tests/counter_harness.js`. |
 | `tests/test_orgunits.py` | The OrgUnit registry of §5.4: snapshot parsing and sentinel stripping, tree resolution and the six diff categories, the strict matching pipeline with `match_status`, the `/api/data` + `/api/harvest` + mirror annotation with the stored row left raw, the local-override → bundled-seed → `null` precedence, and the offline `tests/orgfilter_harness.js` (unit filters, single-entry matching, the CRIS unit badges, the Labs dedup, the active-filter count). |
 | `tests/test_e2e_playwright.py` | The optional Chromium walkthrough of cards, search, the preview modal and the collapsed Organisation `<details>`; auto-skipped unless `playwright` is installed. |
+| `tests/test_ui_glossary.py` | The tooltip layer of §3: the header `?` button, the hidden `#glossary-panel` and its `#glossary-search` / `#glossary-count` row, the `glossary.js` → `preview.js` → `app.js` load order, the `data-tip` references of the static controls, the absence of any native `title`, and the offline `tests/glossary_harness.js` (every entry complete, ASCII and ≤ 95 characters — 150 for the six allowlisted entries that spell out live counts, every `data-tip` and `uiTip()` reference resolving with no retired key left behind, the panel printing the very same tips, the search dropping the sections it empties, `applyUiGlossary()` writing `data-tooltip` and never a `title`, the live 2D Canvas caps, and the popover's 180 ms hover delay, viewport clamping, flip below, Escape/click dismiss and 400-character clip). |
 
 ---
 

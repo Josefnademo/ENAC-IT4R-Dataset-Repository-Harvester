@@ -21,6 +21,12 @@ const SOURCE = fs.readFileSync(
   path.join(__dirname, "..", "frontend", "app.js"),
   "utf8"
 );
+/* index.html loads the tooltip glossary before app.js: the controller reads
+   its tooltip strings through uiTip(), so the sandbox mirrors that order. */
+const GLOSSARY = fs.readFileSync(
+  path.join(__dirname, "..", "frontend", "glossary.js"),
+  "utf8"
+);
 
 function createPage() {
   const sandbox = {
@@ -28,6 +34,7 @@ function createPage() {
     document: { readyState: "loading", addEventListener() {} }
   };
   vm.createContext(sandbox);
+  vm.runInContext(GLOSSARY, sandbox, { filename: "frontend/glossary.js" });
   vm.runInContext(SOURCE, sandbox, { filename: "frontend/app.js" });
   const element = () => ({ textContent: "", innerHTML: "" });
   sandbox.els = {
@@ -114,11 +121,30 @@ function filteredViewAgainstFullDatabase() {
   );
   assert.ok(
     html.includes(
-      'title="Per-source totals count a merged row in both repositories: ' +
-        '254 Zenodo-only + 318 Infoscience-only + 198 merged = 770 stored"'
+      'class="meta-note tip-mark" data-tooltip="Merged rows count in both ' +
+        'sources: 254 Zenodo-only + 318 Infoscience-only + 198 merged = ' +
+        '770 stored."'
     ),
     "the totals tooltip explains the arithmetic"
   );
+  /* Every counter chip names what it counts: exclusive bucket plus source. */
+  assert.ok(
+    page.els.viewMeta.innerHTML.includes(
+      'class="meta-chip" data-tooltip="Zenodo-only rows in the current view ' +
+        '(no Infoscience twin)."'
+    ),
+    "the view chip explains its exclusive bucket"
+  );
+  assert.ok(
+    html.includes(
+      'class="meta-total tip-mark" data-tooltip="All saved records: ' +
+        'Zenodo-only + Infoscience-only + merged."'
+    ),
+    "the stored total names its source"
+  );
+  /* The custom popover is the only tooltip left: no native title anywhere. */
+  assert.ok(!/title=/.test(html + page.els.viewMeta.innerHTML),
+    "the counters carry data-tooltip, not a native title");
   assert.ok(html.includes('class="meta-divider"'));
   assert.ok(html.includes('class="meta-pill"'));
   assert.ok(
