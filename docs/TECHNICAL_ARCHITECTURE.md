@@ -466,7 +466,7 @@ streamed that way and answers a notice pointing at the download.
 The overlay lives in `frontend/preview.js`, loaded before `app.js`; `app.js` calls `initPreview()`
 once and keeps only the delegated `[data-preview-id]` click that forwards to `openPreviewByKey()`.
 State is `previewState` (`item`, `entries`, `index`, `view`, `payload`, `entry`, `chartX`, `chartY`,
-`chartType`, `logY`, `structureStyle`, `token`, `map`); the inner ZIP path is read from
+`chartType`, `logY`, `structureStyle`, `structureMode`, `token`, `map`); the inner ZIP path is read from
 `payload.inner_path`, so the breadcrumb always matches the rendered file, and `loadPreviewFile()`
 resets the view and chart state so a new file never inherits the previous chart axes.
 `renderPreviewPayload()` dispatches on `kind`:
@@ -493,16 +493,25 @@ resets the view and chart state so a new file never inherits the previous chart 
   bounds and binds a popup of up to 12 escaped properties, and a CDN failure reveals the raw JSON.
 * **structure** — a `kind: text` payload whose extension is in `PREVIEW_STRUCTURE_EXTENSIONS`
   (`.xyz`, `.pdb`, `.cif`) is drawn in 3D (`renderPreviewStructure()`). `previewStructureModel()` turns
-  the raw text into `{symbols, text}` — badge-bar symbols plus the 3Dmol-ready body — **without ever
+  the raw text into `{symbols, text, atoms}` — badge-bar symbols, the 3Dmol-ready body and the
+  coordinate records the 2D Canvas viewer draws — **without ever
   mutating the payload**, so **3D | Raw** still shows the untouched bytes, and the parsed model is
   reused for the mount. `previewStructureModel()` drops the incomplete last line of a truncated
-  buffer; `previewXyzAtoms()` keeps only lines carrying an element symbol and three finite numbers,
-  normalises that token through `previewElementSymbol()` (`"Ni1"` → `"Ni"`, `"FE2+"` → `"Fe"`) — what
-  makes a site-labelled `.xyz` such as `sandwich.xyz` (`Ni1` / `Ni2`) render — and rewrites the atom
-  count in the header to the number of atoms kept; `previewPdbSymbols()` and `previewCifSymbols()`
+  buffer; `previewXyzCoordinates()` keeps only lines carrying an element symbol and three finite
+  numbers, normalises that token through `previewElementSymbol()` (`"Ni1"` → `"Ni"`, `"FE2+"` → `"Fe"`) — what
+  makes a site-labelled `.xyz` such as `sandwich.xyz` (`Ni1` / `Ni2`) render — and `previewXyzAtoms()`
+  rewrites the atom count in the header to the number of atoms kept; `previewPdbSymbols()` and
+  `previewCifSymbols()`
   resolve each element through `previewElementFromAtomName()`, which tells a left-justified two-letter
   PDB symbol (`"FE  "`, `"CA  "`) from a right-justified `" CA "` carbonyl carbon and keeps the mmCIF
-  case (`"Fe1"`). `renderPreviewStructureBadges()` prints the atom count plus the first
+  case (`"Fe1"`). Coordinate records come from the same parsers: `previewPdbCoordinates()` reads the
+  fixed PDB columns (x/y/z at 30–54, element at 76–78, falling back to the atom name) and skips a row
+  whose coordinate column is short or holds text, and `previewCifCoordinates()` reads
+  `_atom_site_Cartn_x/y/z` when the loop declares them and otherwise converts
+  `_atom_site_fract_x/y/z` through the unit cell of `previewCifCell()`
+  (`previewCifFractionalToCartesian()`), where `previewCifNumber()` treats `.`/`?` as missing and
+  strips the `10.0(2)` standard uncertainty — a row without usable numbers is skipped, never guessed.
+  `renderPreviewStructureBadges()` prints the atom count plus the first
   `PREVIEW_STRUCTURE_MAX_ELEMENTS = 8` distinct element counts, and no readable atom record falls back
   to the plain text viewer.
   `load3Dmol()` injects `PREVIEW_3DMOL_URL` —
@@ -510,25 +519,55 @@ resets the view and chart state so a new file never inherits the previous chart 
   (jsDelivr answers HTTP 200 where `3dmol.org` answers HTTP 403 to non-browser agents, and an
   unpinned `npm/3dmol/build/…` path would silently swap the renderer under these guards; a test locks
   the pin) — once through the single-flight `structureLibraryPromise`, which resets on failure so the
-  next structure retries. `mountPreviewStructure()` then guards the mount in three steps:
-  `previewWebglAvailable()` probes `webgl2` → `webgl` → `experimental-webgl` on a throwaway canvas and
-  releases that probe context with `WEBGL_lose_context`; a browser that answers `null` gets an
-  explanation (WebGL unavailable — hardware acceleration off or GPU/driver blocked) in
-  `#preview-structure-status` with the raw text revealed, instead of 3Dmol 3.0.0's crash, whose
-  `initGL()` swallows the failed context creation and then dereferences `_gl` (`clearDepth`) with a
-  raw `TypeError`; `whenPreviewStructureReady()` waits one `requestAnimationFrame` (up to ten) for the
-  container to have a non-zero `clientWidth`/`clientHeight`, so a freshly painted tab never builds a
-  0×0 viewer, and re-checks `previewState.token` on every frame so a fast re-render cannot draw into a
-  stale element. A **script-load failure** and a **runtime/WebGL/parse failure** are reported
-  separately: each logs the real error with `console.warn`, writes that message into
-  `#preview-structure-status`, hides the canvas and reveals the raw text, so the banner names the
-  failing stage. The **Ball & Stick / Spacefill / Line** selector restyles the live viewer with no
-  new request, and `destroyPreviewStructure()` runs on every close/reset path (and before the body is
-  replaced): it prefers `viewer.destroy()`, falls back to `viewer.clear()` plus an emptied container
-  when the viewer lacks `destroy()`, catches teardown errors, and finally calls
+  next structure retries, and rejects after `PREVIEW_3DMOL_TIMEOUT_MS = 10000` so a CDN that never
+  answers cannot leave "Building the 3D model…" on screen.
+  `mountPreviewStructure()` degrades in a fixed order: **3D WebGL** (3Dmol.js) → **2D Canvas**
+  (built in, no dependency) → **raw text**. `previewWebglAvailable()` probes `webgl2` → `webgl` →
+  `experimental-webgl` on a throwaway canvas, rejects a `null` or already-lost context and releases
+  the probe context with `WEBGL_lose_context`; the answer is cached in `structureWebglSupport` and only
+  re-probed by an explicit **3D WebGL** click. Probing first matters because 3Dmol 3.0.0's `initGL()`
+  swallows a failed context creation and then dereferences `_gl` (`clearDepth`) with a raw `TypeError`.
+  `whenPreviewStructureReady()` waits one `requestAnimationFrame` (up to ten) for the container to have
+  a non-zero `clientWidth`/`clientHeight`, so a freshly painted tab never builds a 0×0 viewer, and
+  re-checks `previewState.token` on every frame so a fast re-render cannot draw into a stale element.
+  Every 3D failure — WebGL refused or lost, 3Dmol script error, load timeout, a viewer that throws —
+  lands on the 2D Canvas viewer, logs the failing stage with `console.warn`, and writes
+  `PREVIEW_CANVAS_FALLBACK_WEBGL`, `PREVIEW_CANVAS_FALLBACK_LIBRARY` or
+  `PREVIEW_CANVAS_FALLBACK_RENDER` into `#preview-structure-status`; the raw text is revealed only
+  when the 2D context cannot start either, or when the file carries no coordinate record at all.
+  `fallBackToCanvas()` is sticky — it sets `previewState.structureMode = "2d"` for every later file —
+  only when no retry can help (WebGL missing or lost, 3Dmol not loaded); a per-file 3Dmol parse or
+  render throw (3Dmol 3.0.0's CIF parser can fail on a file the 2D parser reads) passes
+  `persistMode = false`, so the Canvas view is shown for that file while the next `.xyz`/`.pdb`/`.cif`
+  still opens in 3D, and the pills are re-highlighted to the renderer actually on screen.
+  That `catch` first calls `discardPreviewViewer()`: 3Dmol 3.0.0 allocates its canvas and GL buffers
+  before parsing, so the half-built viewer is destroyed (`destroy()`, else `clear()`), its WebGL
+  contexts are released with `releasePreviewWebglContext()`, the context-loss watcher and the
+  leftover canvases are dropped, and only then does the Canvas fallback take the container — without
+  that teardown the abandoned viewer kept drawing with unbound buffers
+  (`drawArrays` INVALID_OPERATION).
+  `createPreviewStructureCanvas()` is the fallback viewer: atoms plus bonds inferred from covalent radii
+  (`previewStructureBonds()`, capped at `PREVIEW_CANVAS_MAX_ATOMS = 2500` and
+  `PREVIEW_CANVAS_MAX_BONDS = 7500`, with the radii hoisted out of the inner loop: ~20 ms for a
+  2500-atom sweep, so a 50 000-atom PDB stays responsive), painted back-to-front with
+  `previewProjectStructure()`'s depth sort in CPK colours; drag rotates, the wheel zooms,
+  shift/right-drag pans, hovering shows `O #0 (x, y, z)` and clicking pins it, the **Labels** checkbox
+  draws element symbols (up to `PREVIEW_CANVAS_LABEL_MAX_ATOMS = 1000`, disabled with an explanatory
+  tooltip above that) and **Reset view** restores the fit. Limits are never prose on the canvas: they
+  live in the `2D Canvas` pill tooltip, the **Labels** label tooltip and a compact **Capped** pill
+  whose tooltip carries the exact counts (`Showing the first 2500 of N atoms`). It has none of WebGL's
+  shading, surfaces or ribbons, and `watchPreviewWebglLoss()` moves a live 3D view to Canvas
+  mid-session when the rendered canvas reports `webglcontextlost`. The **Ball & Stick / Spacefill /
+  Line** selector restyles
+  whichever renderer is live (`applyPreviewStructureStyle()`, no new request), and the
+  **3D WebGL | 2D Canvas** pills switch renderer from the cached payload and remember the choice in
+  `previewState.structureMode` (session only; `""` = automatic).
+  `destroyPreviewStructure()` runs on every close/reset path (and before the body is replaced): it
+  drops the context-loss listener, tears the Canvas view down (listeners, pending animation frame,
+  `ResizeObserver`), prefers `viewer.destroy()`, falls back to `viewer.clear()` plus an emptied
+  container when the viewer lacks `destroy()`, catches teardown errors, and finally calls
   `releasePreviewWebgl()` — `WEBGL_lose_context.loseContext()` on the detached canvas, because a
-  browser hands out only a handful of live contexts and 3Dmol never releases one itself. There is no
-  2D fallback: the raw text is the documented degradation.
+  browser hands out only a handful of live contexts and 3Dmol never releases one itself.
 * **zip** — `renderPreviewZip()` serves ZIP and TAR listings identically: the banner names the archive
   format, entry count, real archive size and extension composition (`previewZipSummary()`, e.g.
   `180 .csv · 12 .png`), and appends the `partial_listing` notice for an oversized TAR.
@@ -575,9 +614,9 @@ open.
 by `url + "::" + inner` (`previewCacheKey()`), evicts the least recently used on insert, and the
 `previewState.token` counter invalidates responses that arrive after the selection changed.
 `closePreview()` and every re-render call `destroyPreviewMap()` (Leaflet `remove()` plus a container
-reset), `releasePreviewPdf()`, `destroyPreviewStructure()` (3Dmol `destroy()` plus the WebGL context
-release) and clear the body, so no hidden iframe, WebGL canvas or pending request survives a close, a
-backdrop click or `Escape`.
+reset), `releasePreviewPdf()`, `destroyPreviewStructure()` (the 2D Canvas view, 3Dmol `destroy()` plus
+the WebGL context release) and clear the body, so no hidden iframe, WebGL canvas, canvas listener or
+pending request survives a close, a backdrop click or `Escape`.
 
 ---
 
@@ -614,7 +653,7 @@ is importable.
 |---|---|
 | `tests/test_models_and_storage.py` | Model and storage helpers, delta detection, superset DOI merge, mirror rewrites, run retention, plus the desktop packaging and release contracts (frozen paths, port fallback, single-instance handshake, committed icons, spec wiring, workflow labels, artefact retention, no lint suppressions). |
 | `tests/test_harvester.py` | Funding de-duplication, the shared `Retry-After` reader, unbounded pagination, date splitting above 10 000 hits, 429 retry/back-off and `last_run.id` parity. |
-| `tests/test_preview_and_api.py` | The SSRF allow-list, `PREVIEW_REGISTRY`, every byte parser, ZIP/TAR, TIFF and GeoJSON inspection, the projected-CRS reprojection guard, live `create_server(port=0)` round-trips for every endpoint plus `/favicon.ico`, and the offline `tests/preview_structure_harness.js` (3Dmol and Leaflet mounting in a `vm` sandbox; skipped without `node`). |
+| `tests/test_preview_and_api.py` | The SSRF allow-list, `PREVIEW_REGISTRY`, every byte parser, ZIP/TAR, TIFF and GeoJSON inspection, the projected-CRS reprojection guard, live `create_server(port=0)` round-trips for every endpoint plus `/favicon.ico`, and the offline `tests/preview_structure_harness.js` (3Dmol and Leaflet mounting in a `vm` sandbox, the `.xyz`/`.pdb`/`.cif` coordinate parsers, the WebGL probe and the 2D Canvas fallback including a mid-session `webglcontextlost`, a per-file 3Dmol render failure that stays per-file, the 2500-atom/7500-bond caps with their timings, and the tooltip-only limits; skipped without `node`). |
 | `tests/test_source_counters.py` | The closed provenance partition, the overlap audit, the mirror's `source_partition`, `run.py --audit` output and the offline `tests/counter_harness.js`. |
 | `tests/test_orgunits.py` | The OrgUnit registry of §5.4: snapshot parsing and sentinel stripping, tree resolution and the six diff categories, the strict matching pipeline with `match_status`, the `/api/data` + `/api/harvest` + mirror annotation with the stored row left raw, the local-override → bundled-seed → `null` precedence, and the offline `tests/orgfilter_harness.js` (unit filters, single-entry matching, the CRIS unit badges, the Labs dedup, the active-filter count). |
 | `tests/test_e2e_playwright.py` | The optional Chromium walkthrough of cards, search, the preview modal and the collapsed Organisation `<details>`; auto-skipped unless `playwright` is installed. |

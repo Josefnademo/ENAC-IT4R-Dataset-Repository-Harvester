@@ -1891,7 +1891,7 @@ class PreviewStructureGuardTests(unittest.TestCase):
         self.assertIn("https://unpkg.com/leaflet@1.9.4/dist/leaflet.css", source)
 
     def test_webgl_guard_harness_passes(self) -> None:
-        """Run the mount guards (no WebGL, 0x0 box, Ni1 labels, teardown)."""
+        """Run the structure guards (parsers, WebGL probe, 2D fallback, teardown)."""
         node = shutil.which("node")
         if node is None:
             self.skipTest("node is not installed; the WebGL guard harness cannot run")
