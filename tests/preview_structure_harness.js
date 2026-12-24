@@ -18,6 +18,12 @@ const SOURCE = fs.readFileSync(
   path.join(__dirname, "..", "frontend", "preview.js"),
   "utf8"
 );
+/* index.html loads the tooltip glossary before preview.js: the overlay reads
+   its strings through uiTip() at parse time, so the sandbox mirrors that. */
+const GLOSSARY = fs.readFileSync(
+  path.join(__dirname, "..", "frontend", "glossary.js"),
+  "utf8"
+);
 const WATER = "2\nwater\nO 0 0 0\nH 0 0 1\n";
 const PDB = [
   "ATOM      1  N   ALA A   1      11.104   6.134  -6.504  1.00  0.00           N  ",
@@ -352,6 +358,7 @@ function createPage(settings) {
     };
   }
   vm.createContext(sandbox);
+  vm.runInContext(GLOSSARY, sandbox, { filename: "frontend/glossary.js" });
   vm.runInContext(SOURCE, sandbox, { filename: "frontend/preview.js" });
   page.sandbox = sandbox;
   sandbox.previewEls = { body: page.body };
@@ -765,8 +772,13 @@ async function creationFailure() {
   assert.strictEqual(pills[1].classList.contains("is-active"), true,
     "the pill follows the view that is on screen");
   assert.strictEqual(pills[0].classList.contains("is-active"), false);
-  assert.ok(/this file only/.test(pills[0].title),
-    "the idle 3D pill explains why: " + pills[0].title);
+  const pillTip = pills[0].getAttribute("data-tooltip") || "";
+  assert.ok(/could not be drawn in 3D/.test(pillTip),
+    "the idle 3D pill explains why: " + pillTip);
+  assert.ok(/for this file only/.test(pillTip),
+    "and promises the fallback is per file: " + pillTip);
+  assert.strictEqual(pills[0].title, "",
+    "the popover replaces the native title, it does not add to it");
 
   /* The next file still mounts 3D WebGL, proving the fallback was per-file. */
   page.sandbox.window.$3Dmol = {
@@ -923,10 +935,13 @@ async function largeStructure() {
   assert.strictEqual(labels.disabled, true,
     "Labels is disabled above PREVIEW_CANVAS_LABEL_MAX_ATOMS");
   assert.strictEqual(labels.checked, false, "and it starts unchecked");
-  assert.ok(/1000 atoms/.test(labelsBox.getAttribute("title") || ""),
-    "the label tooltip names the limit: " + labelsBox.getAttribute("title"));
-  assert.ok(/hover inspection/.test(labelsBox.getAttribute("title") || ""),
+  const offTip = labelsBox.getAttribute("data-tooltip") || "";
+  assert.ok(/1000 atoms/.test(offTip),
+    "the label tooltip names the limit: " + offTip);
+  assert.ok(/hover an atom to inspect/.test(offTip),
     "and points at the alternative");
+  assert.strictEqual(labelsBox.title, "",
+    "the checkbox tooltip is the popover, not a native title");
   assert.strictEqual(labelsBox.classList.contains("is-disabled"), true,
     "the label reads as disabled");
 
@@ -934,8 +949,10 @@ async function largeStructure() {
     n.getAttribute("data-structure-capped") === "true");
   assert.ok(capped, "a compact Capped pill marks the limit");
   assert.strictEqual(capped.textContent, "Capped", "the pill stays one word");
-  assert.ok(/2500 of 2600/.test(capped.getAttribute("title") || ""),
-    "the exact counts live in its tooltip: " + capped.getAttribute("title"));
+  assert.ok(/2500 of 2600/.test(capped.getAttribute("data-tooltip") || ""),
+    "the exact counts live in its tooltip: " + capped.getAttribute("data-tooltip"));
+  assert.strictEqual(capped.classList.contains("tip-mark"), true,
+    "the pill shows the dotted discoverability cue");
 }
 
 /** A realistic protein-sized file (363 atoms) keeps Labels enabled and gets the
@@ -953,9 +970,9 @@ async function labelLimits() {
     n.getAttribute("data-structure-labels") === "true");
   assert.strictEqual(labels.disabled, false,
     "Labels stays enabled below PREVIEW_CANVAS_LABEL_MAX_ATOMS");
-  assert.ok(/1000 atoms/.test(labelsBox.getAttribute("title") || ""),
+  assert.ok(/1000 atoms/.test(labelsBox.getAttribute("data-tooltip") || ""),
     "the enabled tooltip still states the ceiling: " +
-    labelsBox.getAttribute("title"));
+    labelsBox.getAttribute("data-tooltip"));
   assert.strictEqual(findNode(page.host, (n) =>
     n.getAttribute("data-structure-capped") === "true"), null,
     "no Capped pill when nothing is capped");
@@ -1083,7 +1100,7 @@ async function toolbarHtml() {
     "the renderer switch is labelled");
   assert.ok(/data-structure-mode="2d" class="is-active"/.test(html),
     "2D Canvas is highlighted when WebGL is refused");
-  assert.ok(/data-structure-mode="3d" class="" title="3D WebGL is unavailable/
+  assert.ok(/data-structure-mode="3d" class="" data-tooltip="No usable WebGL /
     .test(html), "the 3D pill explains why it is off");
   assert.ok(/data-structure-style="style"/.test(html), "the style selector stays");
   assert.strictEqual(sandbox.previewStructureActiveMode(), "2d");
@@ -1093,8 +1110,19 @@ async function toolbarHtml() {
   );
   assert.ok(/data-structure-mode="3d" class="is-active"/.test(htmlish),
     "3D WebGL is the default when the probe succeeds");
-  assert.ok(!/data-structure-mode="3d" class="[^"]*" title=/.test(htmlish),
-    "a working WebGL needs no explanation");
+  assert.ok(/data-structure-mode="3d" class="is-active" data-tooltip="[^"]*WebGL/
+    .test(htmlish), "the working 3D pill still explains what it renders");
+  assert.ok(!/data-tooltip="No usable WebGL/.test(htmlish),
+    "a working WebGL is never labelled unavailable");
+  assert.ok(!/title=/.test(html + htmlish),
+    "the toolbar carries no native title, only the popover attribute");
+  /* Every structure tooltip comes from the one glossary file. */
+  assert.strictEqual(
+    sandbox.PREVIEW_CANVAS_NOTE_TITLE, sandbox.uiTip("viewer.canvas2d"),
+    "the 2D Canvas pill reads its tooltip from the glossary");
+  assert.strictEqual(
+    sandbox.PREVIEW_WEBGL_RETRY_NOTE, sandbox.uiTip("viewer.threeDUnavailable"),
+    "the unavailable note reads its tooltip from the glossary");
 }
 
 /** Clicking the pills switches renderer and re-renders from the payload. */
@@ -1149,6 +1177,43 @@ async function manualToggle() {
 }
 
 
+/** `uiTooltipAttr()` already carries its own leading space and its closing quote,
+ *  so a tag that writes `' '` or `'"'` around it renders a malformed
+ *  `data-tooltip="...""` the browser silently drops. */
+async function tooltipAttrQuotes() {
+  const page = createPage();
+  const sandbox = page.sandbox;
+  const columns = ["name", "n"];
+  const rows = [["a", 1], ["b", 2]];
+  const rendered = [
+    ["profile", sandbox.renderPreviewProfile(columns, rows)],
+    ["chart controls", sandbox.renderPreviewChartControls(columns, rows)],
+    ["zip listing", sandbox.renderPreviewZip({
+      entries: [{ name: "a.csv", ext: "csv", previewable: true }],
+      entry_count: 1,
+      archive_format: "zip",
+      archive_bytes: 2048
+    })]
+  ];
+  for (const [name, html] of rendered) {
+    assert.ok(/data-tooltip="/.test(html),
+      name + " keeps its tooltips: " + html);
+    assert.ok(!/data-tooltip="[^"]*""/.test(html),
+      name + " closes the attribute exactly once: " + html);
+    assert.ok(!/<[a-z]+  /.test(html),
+      name + " leaves no doubled space in a tag: " + html);
+    assert.ok(!/title=/.test(html),
+      name + " carries no native title: " + html);
+  }
+  assert.ok(/<th data-tooltip="[^"]+">Type<\/th>/.test(rendered[0][1]),
+    "a profiled header is one well-formed attribute");
+  assert.ok(/<label class="preview-check" data-tooltip="[^"]+">/.test(rendered[1][1]),
+    "the Log Y label is one well-formed attribute");
+  assert.ok(/<label class="preview-check" data-tooltip="[^"]+">/.test(rendered[2][1]),
+    "the Previewable only label is one well-formed attribute");
+}
+
+
 const CHECKS = [
   ["coordinate parsers (.xyz / .pdb / .cif)", coordinateParsers],
   ["bond inference and the large-structure cap", bondInference],
@@ -1170,7 +1235,8 @@ const CHECKS = [
   ["huge structure stays capped and tooltipped", largeStructure],
   ["363-atom file keeps Labels enabled", labelLimits],
   ["toolbar renderer pills", toolbarHtml],
-  ["manual 3D WebGL / 2D Canvas toggle", manualToggle]
+  ["manual 3D WebGL / 2D Canvas toggle", manualToggle],
+  ["well-formed data-tooltip attributes", tooltipAttrQuotes]
 ];
 
 async function main() {

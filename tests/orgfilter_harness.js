@@ -20,6 +20,12 @@ const SOURCE = fs.readFileSync(
   path.join(__dirname, "..", "frontend", "app.js"),
   "utf8"
 );
+/* index.html loads the tooltip glossary before app.js: the controller reads
+   its tooltip strings through uiTip(), so the sandbox mirrors that order. */
+const GLOSSARY = fs.readFileSync(
+  path.join(__dirname, "..", "frontend", "glossary.js"),
+  "utf8"
+);
 
 function createPage() {
   const sandbox = {
@@ -27,6 +33,7 @@ function createPage() {
     document: { readyState: "loading", addEventListener() {} }
   };
   vm.createContext(sandbox);
+  vm.runInContext(GLOSSARY, sandbox, { filename: "frontend/glossary.js" });
   vm.runInContext(SOURCE, sandbox, { filename: "frontend/app.js" });
   const select = () => ({ innerHTML: "", value: "", addEventListener() {} });
   const element = () => ({ textContent: "" });

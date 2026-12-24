@@ -32,7 +32,7 @@ requirements.txt              requests only — requirements-build.txt: pyinstal
 .github/workflows/build-desktop.yml   CI: QA gate, Windows/macOS zips, GitHub Release on v* tags
 backend/                      config.py, models.py, audit.py, orgunits.py, preview.py, harvester.py,
                               storage.py, logger.py, server.py, scrapers/zenodo.py, scrapers/infoscience.py
-frontend/                     index.html, styles.css, preview.js, app.js (no build step)
+frontend/                     index.html, styles.css, glossary.js, preview.js, app.js (no build step)
 tests/                        offline unittest suite (models, storage, launcher, preview, API, optional E2E)
 docs/                         TECHNICAL_ARCHITECTURE.md + recon/ (Phase 1 probe artefacts)
 data/                         harvester.db + dataset_cache.json + orgunits.json (generated, git-ignored)
@@ -76,11 +76,19 @@ endpoint into `data/orgunits.json` and prints the diff against the stored snapsh
 committed `assets/seed/orgunits.json` answers when `data/orgunits.json` is absent (offline default).
 The **Organisation filters** block is a collapsed `<details>`; see `docs/TECHNICAL_ARCHITECTURE.md` §5.4.
 
+Every metric, count, timestamp, filter, toggle, button, badge, card field and viewer control
+carries a one-glance tooltip (what it shows, in a sentence or two). The prose lives in one file,
+`frontend/glossary.js`: `index.html` points at a key with `data-tip`, `app.js` and `preview.js`
+read the same entries through `uiTip()`, and all of it is painted by ONE custom popover
+(`#ui-tooltip`, driven by `data-tooltip`) instead of native `title` bubbles, so a dotted
+underline marks what is worth hovering. The header `?` button opens a read-only panel with a
+search box, rendered from those very same entries.
+
 | Command | Equivalent | Action |
 |---|---|---|
 | `make run` | `python tasks.py run` | Start the dashboard |
 | `make test` | `python tasks.py test` | Full regression suite (`python -m unittest discover -s tests -v`) |
-| `make check` | `python tasks.py check` | `compileall`, `node --check` on both frontend scripts, then the tests |
+| `make check` | `python tasks.py check` | `compileall`, `node --check` on every frontend script, then the tests |
 | `make harvest` | `python tasks.py harvest` | Seven-day dataset harvest, headless |
 | `make audit` | `python tasks.py audit` | Read-only partition + Zenodo/Infoscience overlap audit |
 | `make orgunits` | `python tasks.py orgunits` | Refresh `data/orgunits.json` (EPFL OrgUnit registry) and print the diff |
@@ -99,6 +107,7 @@ The suite runs offline with no third-party runner; `python tasks.py check` adds 
 | `tests/test_preview_and_api.py` | SSRF allow-list, `PREVIEW_REGISTRY`, the shared byte parsers (CSV/XLSX/notebook/GeoJSON/text/TIFF), in-memory ZIP and TAR inspection, the 1 MB partial TAR listing, `_fetch_bytes` salvage + deadline, TIFF decoding, GeoJSON sampling and stream recovery, EPSG:2056/21781/3857/27700 → WGS84 reprojection with the unknown-CRS guard, and live `create_server(port=0)` round-trips for every endpoint plus `/favicon.ico` |
 | `tests/test_e2e_playwright.py` | Optional Chromium walkthrough of cards, search and the preview modal; auto-skipped unless `playwright` is installed (`pip install playwright`, then `playwright install chromium`) |
 | `tests/test_orgunits.py` | The OrgUnit registry: snapshot parsing, tree resolution and diff, the strict matching pipeline with `match_status`, override → bundled-seed precedence, `/api/data` + `/api/harvest` + mirror annotation, and the offline `tests/orgfilter_harness.js` run in node |
+| `tests/test_ui_glossary.py` | The tooltip layer (`frontend/glossary.js` + `#ui-tooltip`): the header `?` button, the hidden `#glossary-panel` and its search row, the `glossary.js` → `preview.js` → `app.js` load order, the static `data-tip` references, no native `title` left in the markup, and the offline `tests/glossary_harness.js` (every entry complete, ASCII and ≤ 95 characters — 150 for the six allowlisted entries that spell out live counts, every `data-tip` and `uiTip()` reference resolving, the panel printing the very same tips, the search dropping empty sections, `applyUiGlossary()` writing `data-tooltip` and never a `title`, and the popover's hover delay, clamping, flip and dismiss paths) |
 
 ---
 
@@ -135,7 +144,7 @@ close this window to stop`, and closing it stops the server; on Windows it is ti
 
 ## 5. In-browser data preview
 
-`frontend/preview.js` (loaded before `app.js`) owns the overlay; `GET /api/preview` reads a
+`frontend/preview.js` (loaded after `glossary.js`, before `app.js`) owns the overlay; `GET /api/preview` reads a
 hard byte budget per format, declared once in `PREVIEW_REGISTRY` (`extension or basename →
 (handler_kind, byte_limit)`) and published to the UI as `preview_extensions`.
 

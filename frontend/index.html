@@ -24,11 +24,39 @@
       </div>
     </div>
     <div class="header-meta">
+      <!-- One compact glossary button: the panel it opens is rendered from the
+           same UI_GLOSSARY entries as every tooltip, so there is no second
+           place to keep in sync. -->
+      <button type="button" class="glossary-toggle" id="glossary-toggle"
+              aria-expanded="false" aria-controls="glossary-panel"
+              aria-label="Open the glossary">
+        ?
+      </button>
       <span class="version-pill">v1.5</span>
       <span class="status-dot" id="status-dot" aria-hidden="true"></span>
       <span class="status-text" id="status-text">Ready</span>
     </div>
   </header>
+
+  <section class="glossary-panel" id="glossary-panel" role="dialog"
+           aria-label="UI glossary" hidden>
+    <header class="glossary-head">
+      <h2>Glossary</h2>
+      <button type="button" class="glossary-close" id="glossary-close"
+              aria-label="Close the glossary">
+        &times;
+      </button>
+    </header>
+    <!-- Search + live count stay pinned; the body below is re-rendered from
+         UI_GLOSSARY on every keystroke (empty sections are dropped). -->
+    <div class="glossary-search-row">
+      <input type="search" class="glossary-search" id="glossary-search"
+             placeholder="Search terms..." aria-label="Search glossary terms"
+             autocomplete="off" spellcheck="false">
+      <span class="glossary-count" id="glossary-count" aria-live="polite"></span>
+    </div>
+    <div class="glossary-body" id="glossary-body"></div>
+  </section>
 
   <main class="app-shell">
     <aside class="sidebar">
@@ -41,14 +69,14 @@
           <button type="button" class="preset" data-preset="90d" data-days="90">90 Days</button>
           <button type="button" class="preset" data-preset="365d" data-days="365">1 Year</button>
           <button type="button" class="preset" data-preset="all" data-days="0"
-                  title="As much history as the per-run page caps allow">All Time</button>
+                  data-tip="filters.presetAll">All Time</button>
         </div>
         <div class="field-row">
-          <label class="field">
+          <label class="field" data-tip="filters.dateFrom">
             <span>From Date</span>
             <input type="date" id="date-from">
           </label>
-          <label class="field">
+          <label class="field" data-tip="filters.dateTo">
             <span>To Date</span>
             <input type="date" id="date-to">
           </label>
@@ -57,23 +85,24 @@
       </section>
 
       <section class="panel">
-        <h2 class="panel-title">Search</h2>
+        <h2 class="panel-title" data-tip="filters.search">Search</h2>
         <input type="search" id="search-input" class="search-input"
-               placeholder="Title, abstract, author, lab, PI, file type, keyword...">
+               placeholder="Title, abstract, author, lab, PI, file type, keyword..."
+               aria-label="Search records">
         <div class="toggle-list">
-          <label class="toggle">
+          <label class="toggle" data-tip="filters.toggleEnac">
             <input type="checkbox" id="toggle-enac">
             <span>ENAC Units Only</span>
           </label>
-          <label class="toggle">
+          <label class="toggle" data-tip="filters.toggleCode">
             <input type="checkbox" id="toggle-code">
             <span>Has Code Repository</span>
           </label>
-          <label class="toggle">
+          <label class="toggle" data-tip="filters.toggleFunded">
             <input type="checkbox" id="toggle-funded">
             <span>Grant Funded (ORD / Flagship)</span>
           </label>
-          <label class="toggle">
+          <label class="toggle" data-tip="filters.toggleSync">
             <input type="checkbox" id="toggle-sync">
             <span>New / Updated Only</span>
           </label>
@@ -86,7 +115,7 @@
              still announces that a unit filter is narrowing the list. -->
         <details class="org-filters" id="org-filters">
           <summary class="org-filters-summary">
-            <h2 class="panel-title">Organisation filters</h2>
+            <h2 class="panel-title" data-tip="filters.orgSummary">Organisation filters</h2>
             <span class="org-active-count" id="org-active-count" hidden></span>
           </summary>
           <div class="field-stack">
@@ -117,9 +146,13 @@
 
       <section class="panel">
         <h2 class="panel-title">Actions</h2>
-        <button type="button" id="run-harvest" class="btn btn-primary">
-          Run Scraper (Live API)
-        </button>
+        <!-- The wrapper carries the tooltip so the disabled run button still
+             shows it while a harvest is in progress. -->
+        <span class="tip-wrap" data-tip="actions.runHarvest">
+          <button type="button" id="run-harvest" class="btn btn-primary">
+            Run Scraper (Live API)
+          </button>
+        </span>
         <div class="btn-row">
           <button type="button" id="export-csv" class="btn btn-ghost">Export CSV</button>
           <button type="button" id="export-json" class="btn btn-ghost">Export JSON</button>
@@ -136,15 +169,15 @@
             <span class="metric-value" id="metric-records">0</span>
             <span class="metric-label">Records shown</span>
           </div>
-          <div class="metric">
+          <div class="metric" data-tip="metrics.metricLabs">
             <span class="metric-value" id="metric-labs">0</span>
             <span class="metric-label">Labs / Units</span>
           </div>
-          <div class="metric">
+          <div class="metric" data-tip="metrics.metricNew">
             <span class="metric-value" id="metric-new">0</span>
             <span class="metric-label">New (last run)</span>
           </div>
-          <div class="metric">
+          <div class="metric" data-tip="metrics.metricUpdated">
             <span class="metric-value" id="metric-updated">0</span>
             <span class="metric-label">Updated (last run)</span>
           </div>
@@ -154,7 +187,7 @@
 
       <section class="panel console-panel">
         <div class="console-head">
-          <h2 class="panel-title">Scraper Live Console</h2>
+          <h2 class="panel-title" data-tip="actions.consoleLog">Scraper Live Console</h2>
           <button type="button" id="clear-console" class="link-btn">clear</button>
         </div>
         <div class="console-log" id="console-log" role="log" aria-live="polite"></div>
@@ -210,7 +243,7 @@
           <h2 id="preview-title">Record</h2>
         </div>
         <button type="button" class="preview-close" id="preview-close"
-                data-preview-close aria-label="Close preview" title="Close (Esc)">
+                data-preview-close aria-label="Close preview">
           &times;
         </button>
       </header>
@@ -227,6 +260,7 @@
     </div>
   </div>
 
+  <script src="glossary.js"></script>
   <script src="preview.js"></script>
   <script src="app.js"></script>
 </body>

@@ -63,16 +63,12 @@ var PREVIEW_CANVAS_BACKGROUND = "#0f172a";
 var PREVIEW_CANVAS_NOTE = "2D Canvas software fallback: atoms, bonds and " +
   "coordinates only. Drag to rotate, wheel to zoom, shift/right-drag to pan.";
 /* The caps are tooltips, never prose on the canvas: the 2D Canvas pill and the
-   Labels label explain their limits, and a Capped pill reports the real counts. */
-var PREVIEW_CANVAS_NOTE_TITLE = "2D Canvas software fallback (up to " +
-  PREVIEW_CANVAS_MAX_ATOMS + " atoms, " + PREVIEW_CANVAS_MAX_BONDS +
-  " inferred bonds, labels up to " + PREVIEW_CANVAS_LABEL_MAX_ATOMS +
-  " atoms). Drag to rotate, wheel to zoom, shift/right-drag to pan.";
-var PREVIEW_CANVAS_LABEL_ON_TITLE = "Toggle element symbols (up to " +
-  PREVIEW_CANVAS_LABEL_MAX_ATOMS + " atoms; zoom in on dense structures)";
-var PREVIEW_CANVAS_LABEL_OFF_TITLE = "Element labels are hidden above " +
-  PREVIEW_CANVAS_LABEL_MAX_ATOMS + " atoms to keep the canvas readable " +
-  "(zoom in or use hover inspection)";
+   Labels label explain their limits, and a Capped pill reports the real counts.
+   The wording lives in frontend/glossary.js; its functions interpolate the cap
+   constants above at call time, so the numbers stay declared once, here. */
+var PREVIEW_CANVAS_NOTE_TITLE = uiTip("viewer.canvas2d");
+var PREVIEW_CANVAS_LABEL_ON_TITLE = uiTip("viewer.canvasLabelsOn");
+var PREVIEW_CANVAS_LABEL_OFF_TITLE = uiTip("viewer.canvasLabelsOff");
 var PREVIEW_CANVAS_FALLBACK_WEBGL =
   "Switched to 2D Canvas fallback (WebGL unavailable or lost)";
 var PREVIEW_CANVAS_FALLBACK_LIBRARY =
@@ -80,10 +76,8 @@ var PREVIEW_CANVAS_FALLBACK_LIBRARY =
 /* 3Dmol parsed the file and failed: this file only, the renderer choice stays. */
 var PREVIEW_CANVAS_FALLBACK_RENDER =
   "Switched to 2D Canvas fallback (3Dmol.js could not render this file)";
-var PREVIEW_CANVAS_RENDER_NOTE = "3Dmol.js could not render this file in 3D " +
-  "(2D Canvas fallback for this file only)";
-var PREVIEW_WEBGL_RETRY_NOTE = "3D WebGL is unavailable here: no usable WebGL " +
-  "context (hardware acceleration, GPU or driver). Click to retry once.";
+var PREVIEW_CANVAS_RENDER_NOTE = uiTip("viewer.threeDFallbackNote");
+var PREVIEW_WEBGL_RETRY_NOTE = uiTip("viewer.threeDUnavailable");
 /* Standard covalent radii (Angstrom) for bond inference; the van der Waals
    radii drive the drawn sphere size and the CPK colours are 3Dmol's Jmol set. */
 var PREVIEW_COVALENT_RADII = {
@@ -328,7 +322,7 @@ function renderPreviewTrigger(item) {
   }
   return '<button type="button" class="preview-link" data-preview-id="' +
     escapeHtml(previewKey(item)) +
-    '" title="Inspect the record files in the browser without downloading them">' +
+    '">' +
     "Preview Data</button>";
 }
 
@@ -440,6 +434,9 @@ function closePreview() {
   previewState.token += 1;
   previewState.item = null;
   previewState.entries = [];
+  /* The overlay's controls are about to be destroyed: never leave their
+     tooltip floating over the dashboard. */
+  uiTooltipHide();
   destroyPreviewMap();
   destroyPreviewStructure();
   releasePreviewPdf();
@@ -615,7 +612,7 @@ function renderPreviewInnerBar(entry, innerPath) {
   return '<div class="preview-inner-bar">' +
     '<button type="button" class="preview-back" data-preview-back>' +
       "\u2190 Back to " + escapeHtml(archive) + " contents</button>" +
-    '<span class="preview-inner-path" title="' + escapeHtml(innerPath) + '">' +
+    '<span class="preview-inner-path"' + uiTooltipAttr(innerPath) + ">" +
       escapeHtml(innerPath) + "</span>" +
   "</div>";
 }
@@ -684,13 +681,20 @@ function previewViewState(views) {
   return "";
 }
 
+/** Tabular view pill -> its UI_GLOSSARY entry (only where a tip earns its ink). */
+var PREVIEW_TABLE_VIEW_TIPS = {
+  "chart": "viewer.chart"
+};
+
 /** Pill group shared by every tabular view. */
 function renderPreviewViewToggle(views, active) {
   var html = '<div class="preview-view-toggle" role="group" ' +
     'aria-label="Table, profile, chart or map">';
   for (var i = 0; i < views.length; i += 1) {
+    var tipKey = PREVIEW_TABLE_VIEW_TIPS[views[i].value];
     html += '<button type="button" data-table-view="' + escapeHtml(views[i].value) +
-      '" class="' + (views[i].value === active ? "is-active" : "") + '">' +
+      '" class="' + (views[i].value === active ? "is-active" : "") + '"' +
+      uiTooltipAttr(uiTip(tipKey)) + ">" +
       escapeHtml(views[i].label) + "</button>";
   }
   return html + "</div>";
@@ -709,7 +713,8 @@ function renderPreviewTableBody(columns, rows) {
     for (var k = 0; k < columns.length; k += 1) {
       var value = rows[r][k] === undefined || rows[r][k] === null ? "" : rows[r][k];
       haystack.push(String(value));
-      cells += '<td title="' + escapeHtml(value) + '">' + escapeHtml(value) + "</td>";
+      /* A cell is CSS-clamped: the popover reveals the full value. */
+      cells += "<td" + uiTooltipAttr(value) + ">" + escapeHtml(value) + "</td>";
     }
     body += '<tr data-preview-row data-search="' +
       escapeHtml(haystack.join(" ").toLowerCase()) + '">' +
@@ -830,17 +835,22 @@ function renderPreviewProfile(columns, rows) {
   for (var i = 0; i < profiles.length; i += 1) {
     var profile = profiles[i];
     body += "<tr>" +
-      '<td title="' + escapeHtml(profile.name) + '">' + escapeHtml(profile.name) + "</td>" +
+      "<td" + uiTooltipAttr(profile.name) + ">" + escapeHtml(profile.name) + "</td>" +
       '<td><span class="preview-ext">' + escapeHtml(profile.kind) + "</span></td>" +
       '<td class="preview-amount">' + profile.seen + "</td>" +
       '<td class="preview-amount">' + profile.missing + "%</td>" +
-      '<td title="' + escapeHtml(profile.summary) + '">' +
+      "<td" + uiTooltipAttr(profile.summary) + ">" +
         escapeHtml(profile.summary) + "</td>" +
       "</tr>";
   }
   return '<div class="preview-table-wrap"><table class="preview-table preview-profile-table">' +
-    "<thead><tr><th>Column</th><th>Type</th><th>Non-empty</th><th>Missing</th>" +
-    "<th>Summary</th></tr></thead><tbody>" +
+    "<thead><tr>" +
+      '<th>Column</th>' +
+      '<th' + uiTooltipAttr(uiTip("columns.profileType")) + '>Type</th>' +
+      '<th>Non-empty</th>' +
+      '<th' + uiTooltipAttr(uiTip("columns.profileMissing")) + '>Missing</th>' +
+      '<th' + uiTooltipAttr(uiTip("columns.profileSummary")) + '>Summary</th>' +
+    "</tr></thead><tbody>" +
     (body || '<tr><td class="preview-empty" colspan="5">No column to profile</td></tr>') +
     "</tbody></table></div>" +
     '<p class="preview-status">' + profiles.length + " column(s) profiled over " +
@@ -1151,7 +1161,7 @@ function renderPreviewChartControls(columns, rows) {
       '<option value="scatter"' + (model.type === "scatter" ? " selected" : "") +
         ">Scatter</option>" +
     "</select></span>" +
-    '<label class="preview-check"><input type="checkbox" data-chart-log="log"' +
+    '<label class="preview-check"' + uiTooltipAttr(uiTip("viewer.chartLog")) + '><input type="checkbox" data-chart-log="log"' +
       (model.logY ? " checked" : "") + ">Log Y</label>";
   return html;
 }
@@ -1252,10 +1262,12 @@ function renderPreviewChart(columns, rows) {
       continue;
     }
     run.push(placed[d]);
+    /* Hover readout: the shared popover, never an SVG <title> box (which
+       would open next to it and could not be styled or dismissed). */
     dots += '<circle class="preview-chart-dot" cx="' + placed[d].x.toFixed(1) +
-      '" cy="' + placed[d].y.toFixed(1) + '" r="3.2"><title>' +
-      escapeHtml(previewChartLabel(placed[d].label)) + ": " +
-      escapeHtml(previewChartNumber(placed[d].value)) + "</title></circle>";
+      '" cy="' + placed[d].y.toFixed(1) + '" r="3.2"' +
+      uiTooltipAttr(previewChartLabel(placed[d].label) + ": " +
+        previewChartNumber(placed[d].value)) + "></circle>";
   }
   if (run.length) {
     segments.push(run);
@@ -1400,14 +1412,14 @@ function renderPreviewZip(payload) {
         ? ' class="preview-zip-row" data-zip-inner="' + escapeHtml(name) + '"'
         : "") + ">" +
       '<td class="preview-row-num">' + (i + 1) + "</td>" +
-      '<td title="' + escapeHtml(name) + '">' + escapeHtml(name) + "</td>" +
+      "<td" + uiTooltipAttr(name) + ">" + escapeHtml(name) + "</td>" +
       "<td>" + (entry.ext
         ? '<span class="preview-ext">' + escapeHtml(entry.ext) + "</span>"
         : "") + "</td>" +
       "<td>" + escapeHtml(entry.size_human || "") + "</td>" +
       '<td class="preview-zip-action">' + (clickable
         ? '<button type="button" class="preview-pill" data-zip-inner="' +
-          escapeHtml(name) + '" title="Preview ' + escapeHtml(name) + '">Preview</button>'
+          escapeHtml(name) + '">Preview</button>'
         : "") + "</td>" +
       "</tr>";
   }
@@ -1439,10 +1451,10 @@ function renderPreviewZip(payload) {
   }
   /* A partial listing never holds a previewable entry, so the facet is moot. */
   var facet = partial
-    ? '<label class="preview-check" title="A partial listing cannot open a member">' +
+    ? '<label class="preview-check"' + uiTooltipAttr(uiTip("viewer.zipPreviewablePartial")) + '>' +
       '<input type="checkbox" id="preview-zip-previewable" disabled>Previewable only</label>'
-    : '<label class="preview-check"><input type="checkbox" id="preview-zip-previewable">' +
-      "Previewable only</label>";
+    : '<label class="preview-check"' + uiTooltipAttr(uiTip("viewer.zipPreviewable")) + '>' +
+      '<input type="checkbox" id="preview-zip-previewable">Previewable only</label>';
   var tools = '<div class="preview-tools">' +
     '<input type="search" id="preview-zip-filter" class="preview-filter-input" ' +
       'placeholder="Filter by path or extension\u2026" aria-label="Filter archive entries">' +
@@ -1451,8 +1463,13 @@ function renderPreviewZip(payload) {
   "</div>";
   return '<div class="preview-banner">' + escapeHtml(banner) + "</div>" + tools +
     '<div class="preview-table-wrap"><table class="preview-table preview-zip-table">' +
-      '<thead><tr><th class="preview-row-num">#</th><th>File path</th>' +
-      "<th>Extension</th><th>Uncompressed size</th><th>Preview</th></tr></thead><tbody>" +
+      '<thead><tr>' +
+        '<th class="preview-row-num">#</th>' +
+        '<th>File path</th>' +
+        '<th>Extension</th>' +
+        '<th>Uncompressed size</th>' +
+        '<th>Preview</th>' +
+      "</tr></thead><tbody>" +
       (rows || '<tr><td class="preview-empty" colspan="5">The archive is empty</td></tr>') +
     "</tbody></table></div>";
 }
@@ -1856,34 +1873,40 @@ function renderPreviewTiffBadges(metadata) {
   var info = metadata || {};
   var bits = [];
   if (info.width && info.height) {
-    bits.push(info.width + " x " + info.height + " px");
+    bits.push({ text: info.width + " x " + info.height + " px" });
   }
   if (info.bit_depth) {
-    bits.push(info.bit_depth + "-bit");
+    bits.push({ text: info.bit_depth + "-bit" });
   }
   if (info.channels) {
-    bits.push(info.channels === 1 ? "grayscale" : info.channels + " channels");
+    bits.push({
+      text: info.channels === 1 ? "grayscale" : info.channels + " channels"
+    });
   }
   if (info.compression) {
-    bits.push(info.compression);
+    bits.push({ text: info.compression });
   }
   if (info.photometric) {
-    bits.push(info.photometric);
+    bits.push({ text: info.photometric });
   }
   if (info.epsg) {
-    bits.push("GeoTIFF, EPSG:" + info.epsg);
+    bits.push({ text: "GeoTIFF, EPSG:" + info.epsg, tipKey: "badges.tiffGeo" });
   } else if (info.geotiff) {
-    bits.push("GeoTIFF");
+    bits.push({ text: "GeoTIFF", tipKey: "badges.tiffGeo" });
   }
   if (info.tiled) {
-    bits.push("tiled");
+    bits.push({ text: "tiled" });
   }
   if (!bits.length) {
     return "";
   }
   var html = '<div class="preview-badges">';
   for (var i = 0; i < bits.length; i += 1) {
-    html += '<span class="preview-badge">' + escapeHtml(bits[i]) + "</span>";
+    /* Only the GeoTIFF badge explains itself; a header value that reads on its
+       own stays a plain badge. */
+    html += '<span class="preview-badge"' +
+      (bits[i].tipKey ? uiTooltipAttr(uiTip(bits[i].tipKey)) : "") +
+      ">" + escapeHtml(bits[i].text) + "</span>";
   }
   return html + "</div>";
 }
@@ -2542,14 +2565,14 @@ function renderPreviewStructure(payload, entry, ext, parsed) {
       'aria-label="3D WebGL or 2D Canvas renderer">' +
       '<button type="button" data-structure-mode="3d" class="' +
         (mode === "3d" ? "is-active" : "") + '"' +
-        (webgl ? "" : ' title="' + escapeHtml(PREVIEW_WEBGL_RETRY_NOTE) + '"') +
+        uiTooltipAttr(webgl ? uiTip("viewer.threeD") : PREVIEW_WEBGL_RETRY_NOTE) +
         ">3D WebGL</button>" +
       '<button type="button" data-structure-mode="2d" class="' +
-        (mode === "2d" ? "is-active" : "") + '" title="' +
-        escapeHtml(PREVIEW_CANVAS_NOTE_TITLE) + '">2D Canvas</button>' +
+        (mode === "2d" ? "is-active" : "") + '"' +
+        uiTooltipAttr(PREVIEW_CANVAS_NOTE_TITLE) +
+        ">2D Canvas</button>" +
     "</div>";
-    tools += '<span class="preview-axis">' +
-      '<label for="preview-structure-style">Style</label>' +
+    tools += '<span class="preview-axis"><label for="preview-structure-style">Style</label>' +
       '<select id="preview-structure-style" data-structure-style="style">';
     for (var s = 0; s < PREVIEW_STRUCTURE_STYLES.length; s += 1) {
       tools += '<option value="' + escapeHtml(PREVIEW_STRUCTURE_STYLES[s].value) + '"' +
@@ -2743,9 +2766,11 @@ function setPreviewStructureModeUi(mode, note) {
     }
     if (value === "3d") {
       if (note) {
-        button.setAttribute("title", note);
+        button.setAttribute("data-tooltip", note);
       } else if (previewStructureWebglSupport()) {
-        button.removeAttribute("title");
+        /* A working 3Dmol view still explains what it is; the unavailability
+           note is only for the browser that refused WebGL. */
+        button.setAttribute("data-tooltip", uiTip("viewer.threeD"));
       }
     }
   }
@@ -3046,7 +3071,7 @@ function createPreviewStructureCanvas(host, model) {
   var bar = node("div", "preview-structure-overlay", "");
   var tooDense = atoms.length > PREVIEW_CANVAS_LABEL_MAX_ATOMS;
   var labelsBox = node("label", "preview-check", "");
-  labelsBox.setAttribute("title",
+  labelsBox.setAttribute("data-tooltip",
     tooDense ? PREVIEW_CANVAS_LABEL_OFF_TITLE : PREVIEW_CANVAS_LABEL_ON_TITLE);
   var labelsInput = node("input", "", "");
   labelsInput.type = "checkbox";
@@ -3061,7 +3086,6 @@ function createPreviewStructureCanvas(host, model) {
   var resetButton = node("button", "preview-pill", "Reset view");
   resetButton.type = "button";
   resetButton.setAttribute("data-structure-reset", "true");
-  resetButton.setAttribute("title", "Reset rotation, zoom and pan");
   bar.appendChild(resetButton);
 
   /* The caps stay out of the canvas prose: a compact Capped pill reports the
@@ -3077,7 +3101,10 @@ function createPreviewStructureCanvas(host, model) {
   if (capped.length) {
     var cappedPill = node("span", "preview-pill", "Capped");
     cappedPill.setAttribute("data-structure-capped", "true");
-    cappedPill.setAttribute("title", capped.join(". "));
+    cappedPill.setAttribute("data-tooltip", capped.join(". "));
+    if (cappedPill.classList) {
+      cappedPill.classList.add("tip-mark");
+    }
     bar.appendChild(cappedPill);
   }
   host.appendChild(bar);

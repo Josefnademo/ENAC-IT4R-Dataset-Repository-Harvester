@@ -13,7 +13,7 @@ test:
 
 check:
 	$(PYTHON) -m compileall -q backend run.py tests tasks.py
-	node --check frontend/preview.js && node --check frontend/app.js
+	node --check frontend/glossary.js && node --check frontend/preview.js && node --check frontend/app.js
 	$(PYTHON) -m unittest discover -s tests -v
 
 harvest:

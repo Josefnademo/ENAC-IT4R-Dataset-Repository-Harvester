@@ -205,16 +205,18 @@ function copyIdentifier(button) {
 }
 
 /** Shared builder: every tag is a button whose tooltip and filter payload carry
-    the full text, so a CSS-clamped header badge still reveals all of it. */
-function tagButton(value, className) {
+    the full text, so a CSS-clamped header badge still reveals all of it. An
+    explicit `tip` (a UI_GLOSSARY entry) replaces the bare text. The tooltip is
+    a `data-tooltip` attribute, never a native `title`. */
+function tagButton(value, className, tip) {
   var text = String(value === null || value === undefined ? "" : value);
   return '<button type="button" class="' + className + ' is-filterable" data-filter-tag="' +
-    escapeHtml(text) + '" title="' + escapeHtml(text) + '">' + escapeHtml(text) + "</button>";
+    escapeHtml(text) + '"' + uiTooltipAttr(tip || text) + ">" + escapeHtml(text) + "</button>";
 }
 
 /** Every tag is rendered whole and stays clickable so it can drive the search. */
-function filterableBadge(value, className, extraClass) {
-  return tagButton(value, "badge " + className + (extraClass ? " " + extraClass : ""));
+function filterableBadge(value, className, extraClass, tip) {
+  return tagButton(value, "badge " + className + (extraClass ? " " + extraClass : ""), tip);
 }
 
 function applyTagFilter(text) {
@@ -309,13 +311,23 @@ function init() {
     metricUpdated: $("metric-updated"),
     metricsHint: $("metrics-hint"),
     statusDot: $("status-dot"),
-    statusText: $("status-text")
+    statusText: $("status-text"),
+    glossaryToggle: $("glossary-toggle"),
+    glossaryPanel: $("glossary-panel"),
+    glossaryClose: $("glossary-close"),
+    glossarySearch: $("glossary-search"),
+    glossaryCount: $("glossary-count"),
+    glossaryBody: $("glossary-body")
   };
 
   initPreview();
+  applyUiGlossary(document); /* data-tip keys to data-tooltip text */
+  uiTooltipInit(); /* one floating tooltip for every data-tooltip element */
+  initGlossaryPanel();
   applyPreset("7d");
   renderFilterPills();
   bindEvents();
+  bindGlossaryPanel();
   appendConsoleEmpty();
 
   loadData();
@@ -427,6 +439,104 @@ function bindEvents() {
       scheduleLogPoll();
     }
   });
+}
+
+/* ---------------------------------------------------------- glossary panel */
+/* One compact `?` button in the header opens a read-only, searchable list
+   built from the very same UI_GLOSSARY entries every tooltip reads, so there
+   is no second copy of the prose to maintain. No routing, no extra page. */
+function initGlossaryPanel() {
+  renderGlossaryPanel("");
+}
+
+/** Re-render the panel body for `query` and refresh its live count. */
+function renderGlossaryPanel(query) {
+  if (!els.glossaryBody || typeof uiGlossaryPanelView !== "function") {
+    return;
+  }
+  var view = uiGlossaryPanelView(query);
+  els.glossaryBody.innerHTML = view.html;
+  if (els.glossaryCount) {
+    els.glossaryCount.textContent = view.count
+      ? view.count + (view.count === 1 ? " term" : " terms")
+      : "No matching terms";
+  }
+}
+
+function glossaryPanelOpen() {
+  return Boolean(els.glossaryPanel && !els.glossaryPanel.hidden);
+}
+
+function setGlossaryPanel(open) {
+  if (!els.glossaryPanel || !els.glossaryToggle) {
+    return;
+  }
+  els.glossaryPanel.hidden = !open;
+  els.glossaryToggle.setAttribute("aria-expanded", open ? "true" : "false");
+  if (open) {
+    /* The search box is the reason the panel opens: land the caret in it. */
+    if (els.glossarySearch && typeof els.glossarySearch.focus === "function") {
+      els.glossarySearch.focus();
+    }
+    return;
+  }
+  /* Reopening always starts from the full list, not the last search. */
+  if (els.glossarySearch) {
+    els.glossarySearch.value = "";
+  }
+  renderGlossaryPanel("");
+}
+
+function bindGlossaryPanel() {
+  if (els.glossaryToggle) {
+    els.glossaryToggle.addEventListener("click", function () {
+      setGlossaryPanel(!glossaryPanelOpen());
+    });
+  }
+  if (els.glossaryClose) {
+    els.glossaryClose.addEventListener("click", function () {
+      setGlossaryPanel(false);
+      focusGlossaryToggle();
+    });
+  }
+  if (els.glossarySearch) {
+    els.glossarySearch.addEventListener("input", function () {
+      renderGlossaryPanel(els.glossarySearch.value);
+    });
+  }
+  document.addEventListener("keydown", function (event) {
+    if (!event || event.key !== "Escape" || !glossaryPanelOpen()) {
+      return;
+    }
+    /* Escape clears a search first; a second Escape closes the panel. */
+    if (els.glossarySearch && els.glossarySearch.value) {
+      els.glossarySearch.value = "";
+      renderGlossaryPanel("");
+      return;
+    }
+    setGlossaryPanel(false);
+    focusGlossaryToggle();
+  });
+  document.addEventListener("click", function (event) {
+    if (!glossaryPanelOpen() || !event || !event.target) {
+      return;
+    }
+    var target = event.target;
+    if (typeof target.closest !== "function") {
+      return;
+    }
+    /* A click inside the panel or on its toggle keeps the panel open. */
+    if (target.closest("#glossary-panel") || target.closest("#glossary-toggle")) {
+      return;
+    }
+    setGlossaryPanel(false);
+  });
+}
+
+function focusGlossaryToggle() {
+  if (els.glossaryToggle && typeof els.glossaryToggle.focus === "function") {
+    els.glossaryToggle.focus();
+  }
 }
 
 function applyPreset(key) {
@@ -1068,20 +1178,26 @@ function renderMetrics(items) {
   }
 }
 
-/** One source chip: its colored dot, its name and its count. */
-function metaChip(tone, label, count) {
-  return '<span class="meta-chip"><span class="meta-dot is-' + tone +
+/** One source chip: its colored dot, its name, its count and its tooltip. */
+function metaChip(tone, label, count, tipKey) {
+  return '<span class="meta-chip"' + uiTooltipAttr(uiTip(tipKey)) +
+    '><span class="meta-dot is-' + tone +
     '" aria-hidden="true"></span>' + escapeHtml(label) +
     " <b>" + count + "</b></span>";
 }
 
 /** The sources of one scope; `Unknown` only appears when it is not zero. */
-function partitionChips(counts) {
-  var html = metaChip("zenodo", "Zenodo", counts.zenodo_only) +
-    metaChip("infoscience", "Infoscience", counts.infoscience_only) +
-    metaChip("merged", "Merged", counts.merged_both);
+function partitionChips(counts, scope) {
+  var prefix = scope === "view" ? "view" : "db";
+  var html = metaChip("zenodo", "Zenodo", counts.zenodo_only,
+      "metrics." + prefix + "Zenodo") +
+    metaChip("infoscience", "Infoscience", counts.infoscience_only,
+      "metrics." + prefix + "Infoscience") +
+    metaChip("merged", "Merged", counts.merged_both,
+      "metrics." + prefix + "Merged");
   if (counts.other_or_unknown) {
-    html += metaChip("unknown", "Unknown", counts.other_or_unknown);
+    html += metaChip("unknown", "Unknown", counts.other_or_unknown,
+      "metrics." + prefix + "Unknown");
   }
   return html;
 }
@@ -1090,13 +1206,14 @@ function partitionChips(counts) {
 function totalsNote(counts) {
   var stored = counts.zenodo_only + counts.infoscience_only + counts.merged_both +
     (counts.other_or_unknown || 0);
-  var title = "Per-source totals count a merged row in both repositories: " +
-    counts.zenodo_only + " Zenodo-only + " + counts.infoscience_only +
-    " Infoscience-only + " + counts.merged_both + " merged = " + stored + " stored";
+  var arithmetic = counts.zenodo_only + " Zenodo-only + " +
+    counts.infoscience_only + " Infoscience-only + " + counts.merged_both +
+    " merged = " + stored + " stored";
   if (counts.other_or_unknown) {
-    title += " (+ " + counts.other_or_unknown + " unknown)";
+    arithmetic += " (+ " + counts.other_or_unknown + " unknown)";
   }
-  return '<span class="meta-note" title="' + escapeHtml(title) + '">' +
+  var tip = uiTip("metrics.totalsNote", arithmetic);
+  return '<span class="meta-note tip-mark"' + uiTooltipAttr(tip) + ">" +
     counts.zenodo_total + " Zenodo, " + counts.infoscience_total +
     " Infoscience incl. merged</span>";
 }
@@ -1108,20 +1225,23 @@ function renderResultsBar(items) {
   /* View scope: what the active filters keep (`#result-count` holds the total). */
   var view = partitionOf(items);
   els.viewMeta.innerHTML =
-    '<span class="meta-scope" title="Records the active filters and the date ' +
-    'window keep">View</span>' + partitionChips(view);
+    '<span class="meta-scope tip-mark"' +
+    uiTooltipAttr(uiTip("metrics.viewScope")) +
+    ">View</span>" + partitionChips(view, "view");
 
   /* Database scope: every row SQLite holds, whatever the filters, plus the
-     snapshot time as a muted pill. */
+     payload time as a muted pill. */
   var db = state.partition || partitionOf(state.items);
-  var html = '<span class="meta-scope" title="Every row stored in SQLite, ' +
-    'whatever the filters keep">Database</span>' +
-    '<span class="meta-total">' + db.stored_total + " stored</span>" +
-    partitionChips(db) + totalsNote(db);
+  var html = '<span class="meta-scope tip-mark"' +
+    uiTooltipAttr(uiTip("metrics.dbScope")) + ">Database</span>" +
+    '<span class="meta-total tip-mark"' +
+    uiTooltipAttr(uiTip("metrics.dbStored")) +
+    ">" + db.stored_total + " stored</span>" +
+    partitionChips(db, "db") + totalsNote(db);
   if (state.generatedAt) {
     html += '<span class="meta-divider" aria-hidden="true"></span>' +
-      '<span class="meta-pill" title="Dataset snapshot generated at (UTC)">' +
-      escapeHtml(formatTimestamp(state.generatedAt)) + "</span>";
+      '<span class="meta-pill"' + uiTooltipAttr(uiTip("metrics.snapshot")) +
+      ">" + escapeHtml(formatTimestamp(state.generatedAt)) + "</span>";
   }
   els.dbMeta.innerHTML = html;
 }
@@ -1140,17 +1260,18 @@ function renderFilterPills() {
       }
     }
     var active = spec.key === state.activeFilter;
+    var tip = spec.description || spec.label;
     html += '<button type="button" class="filter-pill' + (active ? " is-active" : "") +
       '" data-filter="' + escapeHtml(spec.key) + '" role="tab" aria-selected="' +
-      (active ? "true" : "false") + '" title="' + escapeHtml(spec.description || spec.label) +
-      '">' + escapeHtml(spec.pill || spec.label) +
+      (active ? "true" : "false") + '"' + uiTooltipAttr(tip) +
+      ">" + escapeHtml(spec.pill || spec.label) +
       ' <span class="pill-count">' + count + "</span></button>";
   }
   els.filterPills.innerHTML = html;
 }
 
-function metaRow(label, valueHtml) {
-  return '<div class="meta-row">' +
+function metaRow(label, valueHtml, tipKey) {
+  return '<div class="meta-row"' + uiTooltipAttr(uiTip(tipKey)) + ">" +
     '<span class="meta-label">' + escapeHtml(label) + "</span>" +
     valueHtml +
     "</div>";
@@ -1358,7 +1479,7 @@ function renderUnitBadges(item) {
     itemOverhead: 4,
     separator: "",
     renderItem: function (label) {
-      return filterableBadge(label, "badge-unit");
+      return filterableBadge(label, "badge-unit", "", uiTip("badges.unit"));
     }
   });
 }
@@ -1375,7 +1496,12 @@ function renderFunding(item) {
       separator: "",
       renderItem: function (label) {
         var isOrd = /open research data|ord\b|flagship|programme/i.test(String(label));
-        return filterableBadge(label, "badge-grant", isOrd ? "is-ord" : "");
+        return filterableBadge(
+          label,
+          "badge-grant",
+          isOrd ? "is-ord" : "",
+          isOrd ? uiTip("badges.grantOrd") : ""
+        );
       }
     }) +
   "</span>";
@@ -1442,15 +1568,18 @@ function renderAccess(item) {
 function renderDates(item) {
   var bits = [];
   if (item.publication_date) {
-    bits.push("Published " + item.publication_date);
+    bits.push("Published " + escapeHtml(item.publication_date));
   }
   if (item.created_date && item.created_date !== item.publication_date) {
-    bits.push("Indexed " + item.created_date);
+    /* "Indexed" is the only non-obvious word of the row: it carries the tip. */
+    bits.push('<span class="detail-indexed"' +
+      uiTooltipAttr(uiTip("columns.date")) + ">Indexed " +
+      escapeHtml(item.created_date) + "</span>");
   }
   if (!bits.length) {
     return mutedValue("Date not published");
   }
-  return '<span class="meta-value date-value">' + escapeHtml(bits.join(" \u00b7 ")) + "</span>";
+  return '<span class="meta-value date-value">' + bits.join(" \u00b7 ") + "</span>";
 }
 
 
@@ -1470,9 +1599,11 @@ function renderCard(item) {
   var type = item.resource_type || item.resource_class || "Other";
   var syncBadge = "";
   if (item.sync_status === "new") {
-    syncBadge = '<span class="badge badge-new">NEW</span>';
+    syncBadge = '<span class="badge badge-new"' +
+      uiTooltipAttr(uiTip("badges.syncNew")) + ">NEW</span>";
   } else if (item.sync_status === "updated") {
-    syncBadge = '<span class="badge badge-updated">UPDATED</span>';
+    syncBadge = '<span class="badge badge-updated"' +
+      uiTooltipAttr(uiTip("badges.syncUpdated")) + ">UPDATED</span>";
   }
 
   var recordUrl = safeUrl(item.url);
@@ -1516,37 +1647,39 @@ function renderCard(item) {
     "</div>" +
     abstract +
     '<div class="card-details">' +
-      '<div class="detail"><span class="detail-label">Date</span>' +
+      '<div class="detail">' +
+        '<span class="detail-label">Date</span>' +
         renderDates(item) + "</div>" +
-      '<div class="detail"><span class="detail-label">Access / licence</span>' +
+      '<div class="detail">' +
+        '<span class="detail-label">Access / licence</span>' +
         renderAccess(item) + "</div>" +
-      '<div class="detail"><span class="detail-label">Files</span>' +
+      '<div class="detail">' +
+        '<span class="detail-label">Files</span>' +
         renderFiles(item) + "</div>" +
-      '<div class="detail"><span class="detail-label">Code</span>' +
+      '<div class="detail">' +
+        '<span class="detail-label">Code</span>' +
         renderCodeRepo(item) + "</div>" +
     "</div>" +
     (keywordHtml ? '<div class="card-keywords">' + keywordHtml + "</div>" : "") +
     '<div class="card-footer">' +
       (identifier
-        ? '<button type="button" class="card-id" data-copy="' + escapeHtml(identifier) +
-          '" title="' +
-          (looksLikeDoi(identifier) ? "Click to copy the DOI" : "Click to copy the identifier") +
-          '">' + escapeHtml(identifier) + "</button>"
+        ? '<button type="button" class="card-id" data-copy="' + escapeHtml(identifier) + '"' +
+          uiTooltipAttr(uiTip("actions.copyId")) +
+          ">" + escapeHtml(identifier) + "</button>"
         : "") +
       '<span class="card-links">' +
         renderPreviewTrigger(item) +
         (recordUrl
           ? '<a href="' + escapeHtml(recordUrl) +
-            '" target="_blank" rel="noopener noreferrer" title="' +
-            (merged ? "Infoscience record" : "Record page") + '">Record</a>'
+            '" target="_blank" rel="noopener noreferrer">Record</a>'
           : "") +
         (doiUrl && !doiIsDuplicate && !merged
           ? '<a href="' + escapeHtml(doiUrl) +
-            '" target="_blank" rel="noopener noreferrer" title="Resolve the DOI">DOI</a>'
+            '" target="_blank" rel="noopener noreferrer">DOI</a>'
           : "") +
         (zenodoUrl
           ? '<a href="' + escapeHtml(zenodoUrl) +
-            '" target="_blank" rel="noopener noreferrer" title="Zenodo record (DOI resolver)">Zenodo</a>'
+            '" target="_blank" rel="noopener noreferrer">Zenodo</a>'
           : "") +
         (codeUrl
           ? '<a href="' + escapeHtml(codeUrl) +
@@ -1559,6 +1692,9 @@ function renderCard(item) {
 
 
 function renderCards(items) {
+  /* The cards are rebuilt from scratch: the element a tooltip points at is
+     about to disappear, so the popover goes first. */
+  uiTooltipHide();
   if (!items.length) {
     els.datasetList.innerHTML = "";
     els.emptyState.hidden = false;

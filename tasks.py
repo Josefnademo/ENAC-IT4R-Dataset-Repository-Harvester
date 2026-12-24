@@ -5,7 +5,7 @@
 
     run      start the dashboard on http://127.0.0.1:8080/
     test     run the full regression suite
-    check    compile Python, syntax-check both JS files, then run the tests
+    check    compile Python, syntax-check every frontend JS file, then run the tests
     harvest  run a seven-day dataset harvest
     audit    read-only: stored-row partition and Zenodo/Infoscience overlap audit
     orgunits refresh the local Infoscience OrgUnit registry snapshot
@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PYTHON_SOURCES = ("backend", "run.py", "tests", "tasks.py")
-JS_FILES = ("frontend/preview.js", "frontend/app.js")
+JS_FILES = ("frontend/glossary.js", "frontend/preview.js", "frontend/app.js")
 #: Never descend into environments or VCS folders while cleaning byte-code.
 SKIP_DIRS = frozenset({".git", ".venv", "venv", "env", "node_modules"})
 
